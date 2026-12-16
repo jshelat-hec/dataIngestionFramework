@@ -173,5 +173,5 @@ Each test runs version 3 against the scratch config from S3. For load tests, com
 | 2026-12-16 | S1 | Remote `origin` added and `main` pushed to GitHub. | Kiro |
 | 2026-12-16 | S2, S3, S5, S6 | Connected to Dev (`DEV` profile); recorded the test config in section 1.1 (read-only queries). | Kiro |
 | 2026-12-16 | S6 | `bkpf` liquid cluster value corrected from `_ATUO_` to `_AUTO_` in Dev config. | Owner (verified by Kiro) |
-| 2026-12-16 | S5, S7 | Confirmed the existing `dif_version3` deployment matches baseline `782f821`; proposed test compute. | Kiro |
 | 2026-12-16 | S5 | Dev test harness added (`tests/dev/`); baseline version3 deployed to `dif_version3`; read-only smoke run passed. | Kiro |
+| 2026-12-16 | S5 | Cross-check: exported `dif_version3` code from Dev; `dataIngestionFramework.py` and `sap2databricks_raw_layer_main` match baseline `782f821` line for line. | Kiro |
