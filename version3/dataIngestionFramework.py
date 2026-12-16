@@ -1,0 +1,2224 @@
+import inspect
+import logging, re, json, os, boto3
+from logging import Logger, FileHandler, Handler
+import pandas as pd
+from typing import Optional, List, Tuple, Union
+from databricks.sdk.runtime import dbutils
+from delta.tables import DeltaTable
+from datetime import datetime, timedelta
+from pyspark.sql import Row, functions as func, DataFrame, SparkSession, Column
+
+def init_sync_rec(df_tbl2sync: Row) -> dict:
+    """
+    Initializes a data dictionary for the synchronization process.
+    Args:
+        df_tbl2sync (Row): Row containing source and target table metadata
+    Returns:
+        dict: A dictionary initialized with default values for synchronization
+    """
+    try:
+        # Build source and target object names
+        # Initialize data dictionary
+        sync_rec = {
+            "source_object_name": f"{df_tbl2sync.source_system}.{df_tbl2sync.source_schema}.{df_tbl2sync.source_table}",
+            "target_object_name": f"{df_tbl2sync.target_catalog}.{df_tbl2sync.target_schema}.{df_tbl2sync.target_table}",
+            "load_type": "x",  # Placeholder, to be updated later
+            "error": None,
+            "target_timestamp1": None,
+            "target_timestamp2": None,
+            "adjusted_target_timestamp1": None,
+            "adjusted_target_timestamp2": None,
+            "source_timestamp1": None,
+            "source_timestamp2": None,
+            "filter_expression": "",
+            "records_read": 0,
+            "records_inserted": 0,
+            "records_updated": 0,
+            "records_deleted": 0,
+            "src_table_record_count": 0,
+            "tgt_table_record_count": 0,
+            "sync_start_time": None,
+            "sync_end_time": None,
+            "sync_time_in_minutes": None
+        }
+        return sync_rec
+    except AttributeError as err_text:
+        # Handle missing attributes in df_tbl2sync
+        function_name = inspect.currentframe().f_code.co_name
+        print(f"Function: {function_name}: Error: {err_text}")
+        return {}
+
+
+def exec_query(dif_spark: SparkSession, jdbc_option: dict, query_str: str, lg: logging.Logger = None) -> Optional[
+    DataFrame]:
+    try:
+        if jdbc_option:
+            df = dif_spark.read.format("jdbc").options(**jdbc_option).option("query", query_str).load()
+        else:
+            df = dif_spark.sql(query_str)
+        return df
+
+    except Exception as err_text:
+        function_name = inspect.currentframe().f_code.co_name
+        if lg:
+            lg.error(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        else:
+            print(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        return None
+
+
+def source_system_init(dif_spark: SparkSession, dif_config_catalog_schema: str, source_type: str, source_system: str,
+                       data_sync_category: str, data_sync_frequency: str) -> list[Row]:
+    """
+    Retrieve configuration details for a source system from the metadata catalog.
+    Args:
+        dif_spark (SparkSession): Active Spark session
+        dif_config_catalog_schema (str): Data ingestion framework's config catalog and schema. e.g., dev_data_ingestion_framework.config
+        source_type (str): Type of the source system (e.g., "RDBMS", "API")
+        source_system (str): Specific source system name
+        data_sync_category (str): Sync category filter
+        data_sync_frequency (str): Sync frequency filter
+    Returns:
+        Optional[List[Row]]: List of Rows if data exists, otherwise None
+    """
+    query_str = f"""select s.source_type, s.target_catalog, s.target_schema, s.audit_columns, s.s3bucket_log_path, s.source_table_metadata_query, s.source_table_comment_query, s.source_table_column_comment_query, s.target_table_metadata_query, s.target_table_exists_query, s.target_table_pkey_exists_query, s.dif_timestamps_catalog_schema, s.dif_logs_catalog_schema, t.* from {dif_config_catalog_schema}.{source_type}_source_table as t inner join {dif_config_catalog_schema}.source_system as s on t.source_system = s.source_system where s.source_type = '{source_type}' and s.source_system = '{source_system}' and  ifnull(t.data_sync_category, '%') like '{data_sync_category}' and ifnull(t.data_sync_frequency, '%') like '{data_sync_frequency}' and t.suspend_sync = false order by t.sync_order, t.target_table"""
+    try:
+        df = exec_query(dif_spark, {}, query_str, None)
+        return df.collect() if df else []
+    except Exception as err_text:
+        function_name = inspect.currentframe().f_code.co_name
+        print(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        return []
+
+
+# def create_timestamps_table(dif_spark: SparkSession, df_tbl2sync: Row, catalog_name: str, lg: logging.Logger) -> bool:
+#     """
+#     Create the timestamp table if it does not exist.
+#     Args:
+#         dif_spark (SparkSession): Active Spark session
+#         df_tbl2sync (Row): Row containing table details
+#         catalog_name (str): Name of catalog where the timestamp table is to be created
+#         lg (logging.logger): logging handle
+##     Returns:
+#         bool: True or False
+#     """
+#     timestamp_table_name = f"{df_tbl2sync.dif_timestamps_catalog_schema}.{df_tbl2sync.source_type}_{df_tbl2sync.source_system}_timestamps"
+#
+#     # SQL to create table
+#     query_str = f"""CREATE TABLE IF NOT EXISTS {timestamp_table_name}
+#     (
+#         target_catalog STRING,
+#         target_schema STRING,
+#         target_table STRING,
+#         timestamp1 string,
+#         timestamp2 string,
+#         zdtim_created_utc TIMESTAMP NOT NULL,
+#         zdtim_updated_utc TIMESTAMP NOT NULL
+#     )
+#     """
+#     try:
+#         df = dif_spark.sql(query_str)
+#         if not df:
+#             return False
+#         df = dif_spark.sql(
+#             f"ALTER TABLE {timestamp_table_name} SET TBLPROPERTIES('delta.feature.allowColumnDefaults' = 'supported')")
+#         if not df:
+#             return False
+#         dif_spark.sql(f"ALTER TABLE {timestamp_table_name} ALTER COLUMN zdtim_created_utc SET DEFAULT current_timestamp()")
+#         if not df:
+#             return False
+#         df = dif_spark.sql(f"ALTER TABLE {timestamp_table_name} ALTER COLUMN zdtim_updated_utc SET DEFAULT current_timestamp()")
+#         return True if df else False
+
+#     except Exception as err_text:
+#         lg.error(f"Error creating or configuring table {timestamp_table_name}: {err_text}")
+#         return False
+
+
+def read_timestamp_value(dif_spark: SparkSession, df_tbl2sync: Row, sync_rec: dict, lg: logging.Logger = None) -> bool:
+    """
+    Read and save timestamp values in the 'sync_rec' dictionary
+    Args:
+        dif_spark (SparkSession): Active Spark session
+        df_tbl2sync (Row): Row containing table details
+        sync_rec (dict): Dictionary to store timestamp values
+        lg (logging.logger): logging handle
+    Returns:
+        bool: True or False
+    """
+    timestamp_table_name = f"{df_tbl2sync.dif_timestamps_catalog_schema}.{df_tbl2sync.source_type}_{df_tbl2sync.source_system}_timestamps"
+
+    query_str = f"""SELECT timestamp1, timestamp2 FROM {timestamp_table_name} WHERE target_catalog = '{df_tbl2sync.target_catalog}' AND target_schema = '{df_tbl2sync.target_schema}' AND target_table = '{df_tbl2sync.target_table}'"""
+
+    try:
+        df = exec_query(dif_spark, {}, query_str, lg)
+        ts_row = df.head(1)         # list of type Row
+        if ts_row:
+            sync_rec['target_timestamp1'] = ts_row[0]['timestamp1']
+            sync_rec['target_timestamp2'] = ts_row[0]['timestamp2']
+        else:
+            sync_rec['target_timestamp1'] = None
+            sync_rec['target_timestamp2'] = None
+        return True
+    except Exception as err_text:
+        function_name = inspect.currentframe().f_code.co_name
+        if lg:
+            lg.error(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        else:
+            print(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        return False
+
+
+def write_timestamp_value(dif_spark: SparkSession, df_tbl2sync: Row, sync_rec: dict, lg: logging.Logger = None) -> bool:
+    """
+    Write or update timestamp values in the sync_ts table using a MERGE statement.
+    The function either updates existing records with new timestamp values or inserts new records
+    if no matching record is found. It ensures data integrity by handling NULL values properly.
+    Args:
+        dif_spark (SparkSession): Active Spark session used to execute SQL commands
+        df_tbl2sync (Row): Row object containing metadata like source_type, source_system,
+                           target_catalog, target_schema, and target_table
+        sync_rec (dict): Dictionary containing 'source_timestamp1' and 'source_timestamp2'
+        lg (logging.Logger): Logger object for logging errors and info messages
+
+    Returns:
+        bool: True if the MERGE operation was successful, False otherwise
+    """
+    # Construct table name for better readability
+    timestamp_table_name = f"{df_tbl2sync.dif_timestamps_catalog_schema}.{df_tbl2sync.source_type}_{df_tbl2sync.source_system}_timestamps"
+    query_str = ""
+    try:
+        # Safely handle NULL values and properly format timestamps
+        source_timestamp1 = f"'{sync_rec['source_timestamp1']}'" if sync_rec['source_timestamp1'] and sync_rec[
+            'source_timestamp1'] != "None" else "NULL"
+        source_timestamp2 = f"'{sync_rec['source_timestamp2']}'" if sync_rec['source_timestamp2'] and sync_rec[
+            'source_timestamp2'] != "None" else "NULL"
+
+        # Build the MERGE SQL query
+        query_str = f"""
+        MERGE INTO {timestamp_table_name} AS tgt
+        USING (
+            SELECT 
+                '{df_tbl2sync.target_catalog}' AS target_catalog, 
+                '{df_tbl2sync.target_schema}' AS target_schema, 
+                '{df_tbl2sync.target_table}' AS target_table, 
+                {source_timestamp1} AS timestamp1, 
+                {source_timestamp2} AS timestamp2
+        ) AS src
+        ON tgt.target_catalog = src.target_catalog 
+           AND tgt.target_schema = src.target_schema 
+           AND tgt.target_table = src.target_table
+        WHEN MATCHED THEN 
+            UPDATE SET 
+                zdtim_updated_utc = current_timestamp(), 
+                timestamp1 = src.timestamp1, 
+                timestamp2 = src.timestamp2
+        WHEN NOT MATCHED THEN 
+            INSERT (target_catalog, target_schema, target_table, timestamp1, timestamp2) 
+            VALUES (src.target_catalog, src.target_schema, src.target_table, src.timestamp1, src.timestamp2)
+        """
+        df = exec_query(dif_spark, {}, query_str, lg)
+        return True if df else False
+    except Exception as err_text:
+        function_name = inspect.currentframe().f_code.co_name
+        if lg:
+            lg.error(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        else:
+            print(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        return False
+
+
+def get_source_system_option(scope_name: str) -> dict:
+    """
+    Retrieves source system options based on the provided scope name.
+    Args:
+        scope_name (str): Name of the secret scope
+    Returns:
+        dict: Connection options for the source system
+    Raises:
+        ValueError: If the scope_name is unsupported.
+    """
+    # Common JDBC scopes
+    # Handle Snowflake separately
+    if scope_name == "snowflake":
+        return {
+                "sfAccountName": dbutils.secrets.get(scope=scope_name, key="account_name"),
+                "sfURL" : dbutils.secrets.get(scope=scope_name, key="account"),
+                "sfUser" : dbutils.secrets.get(scope=scope_name, key="user"),
+                "sfPassword" : dbutils.secrets.get(scope=scope_name, key="password"),
+                "sfDatabase" : dbutils.secrets.get(scope=scope_name, key="database"),
+                "sfSchema" : dbutils.secrets.get(scope=scope_name, key="schema"),
+                "sfWarehouse" : dbutils.secrets.get(scope=scope_name, key="warehouse"),
+                "sfSSL" : "on"
+               }    # If scope_name is unsupported
+    else:
+        return {
+                "user": dbutils.secrets.get(scope=scope_name, key="user"),
+                "password" : dbutils.secrets.get(scope=scope_name, key="password"),
+                "url" : dbutils.secrets.get(scope=scope_name, key="jdbc_url"),
+                "driver" : dbutils.secrets.get(scope=scope_name, key="jdbc_driver_class")
+               }
+
+
+def load_source_table_columns(dif_spark: SparkSession, jdbc_options: dict, df_tbl2sync: Row, lg: logging.Logger = None) -> \
+        Optional[DataFrame]:
+    """
+    Load column metadata from the source table via JDBC.
+    Args:
+        dif_spark (SparkSession): Active Spark session
+        jdbc_options (dict): JDBC connection options
+        df_tbl2sync (Row): Metadata row containing source table details
+        lg (logging.Logger): Logger object for logging errors and info messages
+    Returns:
+        Optional[DataFrame]: Spark DataFrame with column metadata or None if no columns found
+    """
+    query_str = df_tbl2sync.source_table_metadata_query.format(source_schema=df_tbl2sync.source_schema,
+                                                               source_table=df_tbl2sync.source_table)
+    try:
+        df_src = exec_query(dif_spark, jdbc_options, query_str, lg)
+        if not df_src.head(1):
+            return None
+
+        df_src = df_src.cache()
+        df_src.count()  ## force caching
+        return df_src
+    except Exception as err_text:
+        function_name = inspect.currentframe().f_code.co_name
+        if lg:
+            lg.error(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        else:
+            print(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        return None
+
+
+def build_column_clause(df: DataFrame, src_col_name: Optional[str] = None, tgt_col_name: Optional[str] = None,
+                        filter_condition: Optional[Column] = None,
+                        col_to_order: Optional[Union[str, Tuple[str, str], List[Tuple[str, str]]]] = None,
+                        default_order: str = "asc", src_prefix: str = "", tgt_prefix: str = "",
+                        quote_char: str = "`", aliasing: str = "No") -> str:
+    """
+    Generates a comma-separated string of columns or SQL join conditions from the given DataFrame,
+    optionally filtered, ordered, prefixed, and quoted.
+    Args:
+        df (DataFrame): DataFrame with mapping metadata
+        src_col_name (Optional[str]): Column name from source
+        tgt_col_name (Optional[str]): Column name from target
+        filter_condition (Optional[Column]): Optional filter to apply
+        col_to_order (Optional): A string (column name), a tuple (col, direction),
+                             or a list of such tuples
+        default_order (str): Default sort order for string-based order_by. "asc" or "desc"
+        src_prefix (str): Optional prefix for source columns
+        tgt_prefix (str): Optional prefix for target columns
+        quote_char (str): Character to wrap around column names (default: backtick "`")
+        aliasing (str): Whether to use aliases exclusively for source columns
+    Returns:
+        str: Comma-separated string of column names or join conditions
+    """
+    try:
+        if not src_col_name and not tgt_col_name:
+            print("At least one of 'src_col_name' or 'tgt_col_name' must be provided.")
+            return ""
+
+        if isinstance(filter_condition, Column):
+            df = df.filter(filter_condition)
+
+        def get_sort_expr(col_name: str, direction: str):
+            direction = direction.lower()
+            # if direction not in ("asc", "desc"):
+            #     print(f"Invalid sort direction: {direction}. Use 'asc' or 'desc'.")
+            return func.col(col_name).desc() if direction == "desc" else func.col(col_name).asc()
+
+        if col_to_order:
+            if isinstance(col_to_order, str):
+                df = df.orderBy(get_sort_expr(col_to_order, default_order))
+            elif isinstance(col_to_order, tuple):
+                df = df.orderBy(get_sort_expr(*col_to_order))
+            elif isinstance(col_to_order, list):
+                df = df.orderBy(*[get_sort_expr(col, direction) for col, direction in col_to_order])
+
+        rows = df.collect()
+        if not rows:
+            return ""
+
+        src_prefix = f"{src_prefix}." if src_prefix else ""
+        tgt_prefix = f"{tgt_prefix}." if tgt_prefix else ""
+
+        def quoted_col(col_name: str) -> str:
+            return f"{quote_char}{col_name}{quote_char}" if quote_char else col_name
+
+        if src_col_name and tgt_col_name:
+            return " and ".join(f"{src_prefix}{quoted_col(row[src_col_name])} = {tgt_prefix}{quoted_col(row[tgt_col_name])}" for row in rows)
+        elif src_col_name and tgt_col_name is None and aliasing.lower() == "yes":
+            return ", ".join(f"{src_prefix}{quoted_col(row[src_col_name])} as {quoted_col(row['src_column_name'])}" for row in rows)
+        elif src_col_name and tgt_col_name is None and aliasing.lower() != "yes":
+           return ", ".join(f"{src_prefix}{quoted_col(row[src_col_name])}" for row in rows)
+        else:
+            return ", ".join(f"{tgt_prefix}{quoted_col(row[tgt_col_name])}" for row in rows)
+    except Exception as err_text:
+        function_name = inspect.currentframe().f_code.co_name
+        print(f"Function: {function_name} Error: {err_text}")
+        return ""
+
+
+def target_object_exists(dif_spark: SparkSession, query_str: str, lg: logging.Logger = None) -> int:
+    """
+    Check if the target table has a primary key defined.
+    The function queries the system.information_schema.table_constraints and key_column_usage
+    to determine if a PRIMARY KEY constraint exists for the specified table.
+    Args:
+        dif_spark (SparkSession): Active Spark session to execute SQL commands
+        query_str (Str): metadata query to check presence of target object
+        lg (logging.Logger): Logger object for logging errors and info messages
+    Returns:
+        int:
+            1 if the primary key exists,
+            0 if the primary key does not exist,
+           -1 if there was an error during execution
+    """
+    # Build the SQL query to check for primary key existence
+    try:
+        df = exec_query(dif_spark, {}, query_str, lg)
+        if df.head(1):
+            return 1  # Object exists
+        else:
+            return 0  # Object not found
+    except Exception as err_text:
+        function_name = inspect.currentframe().f_code.co_name
+        if lg:
+            lg.error(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        else:
+            print(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        return -1
+
+
+def set_target_table_properties(dif_spark: SparkSession, df_tbl2sync: Row, lg: logging.Logger = None) -> bool:
+    """
+    Set various Delta table properties to optimize table behavior.
+    The function applies multiple table properties to a Delta table, including enabling column defaults,
+    optimizing write behavior, enabling deletion vectors, and other performance improvements.
+    Args:
+        dif_spark (SparkSession): Active Spark session to execute SQL commands
+        df_tbl2sync (Row): Row object containing target_catalog, target_schema, and target_table
+        lg (logging.Logger): Logger object for logging errors and info messages
+    Returns:
+        bool: True if all table properties were successfully set, False otherwise
+    """
+    # Build table identifier for cleaner code
+    target_table_name = f"{df_tbl2sync.target_catalog}.{df_tbl2sync.target_schema}.{df_tbl2sync.target_table}"
+    # Define the table properties to set
+    target_table_properties = {
+        "delta.feature.allowColumnDefaults": "'supported'",
+        "delta.dataSkippingNumIndexedCols": "'-1'",
+        "delta.ColumnMapping.Mode": "'name'",
+        "delta.autoOptimize.optimizeWrite": "'true'",
+        "delta.enableDeletionVectors": "'true'"
+    }
+    try:
+        # Apply each property in a loop
+        for prop, value in target_table_properties.items():
+            query_str = f"ALTER TABLE {target_table_name} SET TBLPROPERTIES('{prop}' = {value})"
+            exec_query(dif_spark, {}, query_str, lg)
+        return True
+    except Exception as err_text:
+        function_name = inspect.currentframe().f_code.co_name
+        if lg:
+            lg.error(f"Function: {function_name} Error: {err_text}")
+        else:
+            print(f"Function: {function_name} Error: {err_text}")
+        return False
+
+
+def create_target_table(dif_spark: SparkSession, df_tbl2sync: Row, df_src: DataFrame, lg: logging.Logger = None) -> bool:
+    """
+    Create a target table in Spark based on the source DataFrame and metadata.
+    This function:
+    - Constructs the target table schema based on source DataFrame
+    - Creates the target table
+    - Applies delta table properties
+    Args:
+        dif_spark (SparkSession): Active Spark session
+        df_tbl2sync (Row): Metadata for source and target tables
+        df_src (DataFrame): Source DataFrame used to define target schema
+        lg (logging.Logger): Logger object for logging
+    Returns:
+        bool: True if the table was created and configured successfully, False otherwise
+    """
+    try:
+        # Construct table columns DDL from source DataFrame
+        src_columns = df_src.collect()
+        tab_columns = ", ".join(
+            "`" + src_col.src_column_name + "`" + "    " + src_col.tgt_data_type + "    " + src_col.tgt_null_status + "    COMMENT '" + (
+                        src_col.src_column_comment or "").replace("'", "\\'").replace('"', '\\"') + "'" for src_col in
+            src_columns)
+
+        # Create target table
+        table_name = f"{df_tbl2sync.target_catalog}.{df_tbl2sync.target_schema}.{df_tbl2sync.target_table}"
+        query_str = f"CREATE TABLE {table_name} ({tab_columns})"
+        exec_query(dif_spark, {}, query_str, lg)
+
+        # set Delta table properties
+        set_target_table_properties(dif_spark, df_tbl2sync, lg)
+        return True
+    except Exception as err_text:
+        function_name = inspect.currentframe().f_code.co_name
+        if lg:
+            lg.error(f"Function: {function_name} Error: {err_text}")
+        else:
+            print(f"Function: {function_name} Error: {err_text}")
+        return False
+
+
+def add_target_table_comments(dif_spark: SparkSession, jdbc_options: dict, df_tbl2sync: Row, lg: logging.Logger = None) -> bool:
+    """
+    Get table comments from source table and update target table.
+    Args:
+        dif_spark (SparkSession): Active Spark session
+        jdbc_options (dict): JDBC options for metadata extraction
+        df_tbl2sync (Row): Metadata for source and target tables
+        lg (logging.Logger): Logger object for logging
+    Returns:
+        bool: True if the table was created and configured successfully, False otherwise
+    """
+    target_table_name = f"{df_tbl2sync.target_catalog}.{df_tbl2sync.target_schema}.{df_tbl2sync.target_table}"
+    query_str = df_tbl2sync.source_table_comment_query.format(source_schema=df_tbl2sync.source_schema,
+                                                              source_table=df_tbl2sync.source_table)
+    try:
+        # Fetch table comment metadata query
+        df = exec_query(dif_spark, jdbc_options, query_str, lg)
+        comment = df.first()
+        tbl_comment = comment[0] if comment else None
+        # Set table comment if exists
+        if tbl_comment:
+            tbl_comment_cleaned = tbl_comment.replace("'", "\\'").replace('"', '\\"')
+            query_str = f"ALTER TABLE {target_table_name} SET TBLPROPERTIES('comment' = '{tbl_comment_cleaned}')"
+            exec_query(dif_spark, {}, query_str, lg)
+        return True
+    except Exception as err_text:
+        function_name = inspect.currentframe().f_code.co_name
+        if lg:
+            lg.error(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        else:
+            print(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        return False
+
+
+def add_target_table_column_tags(dif_spark: SparkSession, jdbc_options: dict, df_tbl2sync: Row, lg: logging.Logger = None) -> bool:
+    """
+    Get table comments from source table and update target table.
+    Args:
+        dif_spark (SparkSession): Active Spark session.
+        jdbc_options (dict): JDBC options for metadata extraction.
+        df_tbl2sync (Row): Metadata for source and target tables.
+        lg (logging.Logger): Logger object for logging.
+    Returns:
+        bool: True if the table was created and configured successfully, False otherwise.
+    """
+    target_table_name = f"{df_tbl2sync.target_catalog}.{df_tbl2sync.target_schema}.{df_tbl2sync.target_table}"
+    query_str = df_tbl2sync.source_table_column_comment_query.format(source_schema=df_tbl2sync.source_schema,
+                                                                     source_table=df_tbl2sync.source_table)
+    try:
+        # Build the column comment metadata query
+        # Read metadata using JDBC
+        df = exec_query(dif_spark, jdbc_options, query_str, lg)
+        # Set tags for columns
+        for row in df.collect():
+            tags = []
+            for attribute in ["rollname", "domname", "checktable"]:
+                value = getattr(row, attribute, None)
+                if value and str(value).strip():
+                    tags.append(f'"{attribute}" = "{value}"')
+            if tags:
+                tags_str = ', '.join(tags)
+                query_str = f"""ALTER TABLE {target_table_name} ALTER COLUMN `{row.src_column_name}` SET TAGS ({tags_str});"""
+                exec_query(dif_spark, {}, query_str, lg)
+        return True
+    except Exception as err_text:
+        function_name = inspect.currentframe().f_code.co_name
+        if lg:
+            lg.error(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        else:
+            print(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        return False
+
+
+def add_additional_columns(dif_spark: SparkSession, df_tbl2sync: Row, column_type: str, lg: logging.Logger) -> bool:
+    """
+    Add additional columns (computed or audit) to the target table based on provided specifications.
+    The function reads column specifications from JSON, adds new columns to the target table,
+    sets their nullability, and applies default values where specified.
+    Args:
+        dif_spark (SparkSession): Active Spark session for executing SQL commands.
+        df_tbl2sync (Row): Row object containing target table details and column specs.
+        column_type (str): Type of columns to add ('computed columns' or 'audit columns').
+        lg (logging.Logger): Logger object for logging errors and information.
+    Returns:
+        bool: True if columns were successfully added and modified, False otherwise.
+    """
+
+    column_specs = None
+    # Parse column specifications based on column_type
+    try:
+        if df_tbl2sync.computed_column and column_type == 'computed columns':
+            column_specs = json.loads(df_tbl2sync.computed_column)
+        elif df_tbl2sync.audit_columns and column_type == 'audit columns':
+            column_specs = json.loads(df_tbl2sync.audit_columns)
+
+        # If there are no columns to process, exit early
+        if not column_specs:
+            return True
+    except json.JSONDecodeError as err_text:
+        function_name = inspect.currentframe().f_code.co_name
+        if lg:
+            lg.error(f"{function_name}: column_type: {column_type} Error: {err_text}")
+        else:
+            print(f"{function_name}: column_type: {column_type} Error: {err_text}")
+        return False
+
+    target_table_name = f"{df_tbl2sync.target_catalog}.{df_tbl2sync.target_schema}.{df_tbl2sync.target_table}"
+    query_str = ""
+    # Process each column specification
+    try:
+        for col_spec in column_specs:
+            tgt_column = col_spec.get("tgt_column")
+            tgt_column_type = col_spec.get("tgt_column_type")
+            tgt_column_comment = col_spec.get("tgt_column_comment")
+            tgt_column_nullability = col_spec.get("tgt_column_nullability")
+            tgt_column_default = col_spec.get("tgt_column_default")
+
+            if tgt_column:
+                # Add the column
+                query_str = f"""ALTER TABLE {target_table_name} ADD COLUMN {tgt_column} {tgt_column_type} COMMENT "{tgt_column_comment}";"""
+                exec_query(dif_spark, {}, query_str, lg)
+
+                # Set nullability if specified
+                if tgt_column_nullability:
+                    query_str = f"""ALTER TABLE {target_table_name} ALTER COLUMN {tgt_column} SET {tgt_column_nullability};"""
+                    exec_query(dif_spark, {}, query_str, lg)
+
+                # Set default value if specified
+                if tgt_column_default:
+                    query_str = f"""ALTER TABLE {target_table_name} ALTER COLUMN {tgt_column} SET DEFAULT {tgt_column_default};"""
+                    exec_query(dif_spark, {}, query_str, lg)
+        return True
+    except Exception as err_text:
+        function_name = inspect.currentframe().f_code.co_name
+        if lg:
+            lg.error(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        else:
+            print(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        return False
+
+
+def create_target_table_pkey(dif_spark: SparkSession, df_tbl2sync: Row, df_src: DataFrame, lg: logging.Logger = None) -> bool:
+    """
+        Add a primary key constraint to the target table based on source DataFrame metadata.
+        The function constructs and executes an ALTER TABLE statement to add a primary key,
+        with "RELY" specified to allow query optimizations even if the constraint is not enforced.
+        Args:
+            dif_spark (SparkSession): Active Spark session for executing SQL commands.
+            df_tbl2sync (Row): Metadata for source and target tables.
+            df_src (DataFrame): Source DataFrame containing primary key column information.
+            lg (logging.Logger): Logger object for logging.
+        Returns:
+            bool: True if the primary key was successfully added, False otherwise.
+        """
+    query_str = ""
+    try:
+        filter_by = func.col("src_pk_column_name").isNotNull()  # need only primary key columns
+        order_by = "src_pk_column_position"
+        pk_key_cols = build_column_clause(df_src, "src_pk_column_name", None, filter_by, order_by, "asc", "", "", "`", "No")
+
+        if pk_key_cols:
+            # Build the ALTER TABLE SQL statement
+            target_table_name = f"{df_tbl2sync.target_catalog}.{df_tbl2sync.target_schema}.{df_tbl2sync.target_table}"
+            query_str = f"ALTER TABLE {target_table_name} ADD PRIMARY KEY ({pk_key_cols}) RELY"
+            exec_query(dif_spark, {}, query_str, lg)
+        else:
+            if lg:
+                lg.info(f"No primary key found for table {df_tbl2sync.target_table}.")
+            else:
+                print(f"No primary key found for table {df_tbl2sync.target_table}.")
+        return True
+    except Exception as err_text:
+        function_name = inspect.currentframe().f_code.co_name
+        if lg:
+            lg.error(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        else:
+            print(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        return False
+
+
+def check_and_create_target_table(dif_spark: SparkSession, jdbc_options: dict, df_tbl2sync: Row, df_src: DataFrame, sync_rec: dict, lg: logging.Logger = None) -> str:
+    is_table_created = 'No'
+    query_str = ""
+    try:
+        query_str = df_tbl2sync.target_table_exists_query.format(target_catalog=df_tbl2sync.target_catalog,
+                                                                       target_schema=df_tbl2sync.target_schema,
+                                                                       target_table=df_tbl2sync.target_table)
+        table_exists = target_object_exists(dif_spark, query_str, lg)
+        if table_exists == -1:  ## error occurred when checking existence of target table
+            return is_table_created
+        if table_exists == 0:  ## table does not exist
+            if not create_target_table(dif_spark, df_tbl2sync, df_src, lg):
+                return is_table_created
+
+            # Add comments to target table
+            add_target_table_comments(dif_spark, jdbc_options, df_tbl2sync, lg)
+            # Add column tags to target table
+            add_target_table_column_tags(dif_spark, jdbc_options, df_tbl2sync, lg)
+
+            # Apply post-creation SQL if available
+            if (df_tbl2sync.post_creation_sql or "").strip():
+                exec_query(dif_spark, jdbc_options, df_tbl2sync.post_creation_sql, lg)
+
+            # Add computed columns, if any - add these first before adding audit columns
+            add_additional_columns(dif_spark, df_tbl2sync, column_type='computed columns', lg=lg)
+
+            # Add audit columns
+            add_additional_columns(dif_spark, df_tbl2sync, column_type='audit columns', lg=lg)
+
+            is_table_created = 'Yes'  # set table created
+            # Create an empty timestamp record for target table
+            if df_tbl2sync.timestamp_expression or df_tbl2sync.timestamp_query:
+                write_timestamp_value(dif_spark, df_tbl2sync, sync_rec, lg)
+        else:
+            is_table_created = 'Yes'        ## table exists
+
+        query_str = df_tbl2sync.target_table_pkey_exists_query.format(target_catalog=df_tbl2sync.target_catalog,
+                                                                           target_schema=df_tbl2sync.target_schema,
+                                                                           target_table=df_tbl2sync.target_table)
+        pkey_exists = target_object_exists(dif_spark, query_str, lg)
+        if pkey_exists == 0:  ## pkey does not exist
+            create_target_table_pkey(dif_spark, df_tbl2sync, df_src, lg)
+
+        return is_table_created
+    except Exception as err_text:
+        function_name = inspect.currentframe().f_code.co_name
+        if lg:
+            lg.error(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        else:
+            print(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        return is_table_created
+
+
+def load_target_table_cluster_columns(dif_spark: SparkSession, target_table_name: str, lg: logging.Logger = None) -> Optional[DataFrame]:
+    """
+    Extract clustering columns from the target table metadata.
+    Args:
+        dif_spark (SparkSession): Active Spark session.
+        target_table_name (str): Fully qualified target table name.
+        lg (logging.Logger): Logger object for logging errors and info messages.
+    Returns:
+        Optional[DataFrame]: DataFrame containing clustering column names and positions,
+                             or None if no clustering columns exist.
+    """
+    query_str = f"DESCRIBE EXTENDED {target_table_name}"
+    try:
+        # Execute the DESCRIBE EXTENDED query
+        df = exec_query(dif_spark, {}, query_str, lg)
+        if not df.head(1):
+            return None
+
+        # Filter to row containing clusteringColumns
+        lc_info = df.filter(df.col_name.contains("Table Properties")).select("data_type").head(1)
+
+        # Return None if no clustering columns are found
+        if not lc_info or not lc_info[0].data_type:
+            return None
+
+        lc_auto = None
+        lc_cols = None
+
+        # Extract clustering columns using a refined regex pattern
+        pattern = r"(clusterByAuto|clusteringColumns)=(\[(?:\[.*?\](?:,\[.*?\])*)\]|[^,\]]+)"
+        matches = re.findall(pattern, lc_info[0].data_type)
+
+        for key, val in matches:
+            if key == "clusterByAuto":
+                lc_auto = val.strip().lower()
+            elif key == "clusteringColumns":
+            # Example value: '[["BELNR"],["/SAPF15/STATUS"]]'
+                cleaned = val.strip("[]")
+                cleaned = cleaned.replace("[", "").replace("]", "").replace('"', "")
+                lc_cols = [c.strip() for c in cleaned.split(",") if c.strip()]
+
+        # when clusterByAuto is true contents of "clusteringColumns may not always be empty"
+        if lc_auto == 'true' or not lc_cols:
+            return None  # Return None if 'clusteringColumns' is empty or clusterByAuto is true
+
+        # Create DataFrame with clustering column names
+        df_cluster_columns = dif_spark.createDataFrame([Row(tgt_cluster_column_name=col.strip('"'), tgt_cluster_column_position=colid+1) for colid, col in enumerate(lc_cols)])
+        return df_cluster_columns
+    except Exception as err_text:
+        function_name = inspect.currentframe().f_code.co_name
+        if lg:
+            lg.error(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        else:
+            print(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        return None
+
+
+def load_target_table_columns(dif_spark: SparkSession, df_tbl: Row, lg: logging.Logger = None) -> Optional[DataFrame]:
+    """
+    Load target table columns, including primary key and clustering column details.
+    Args:
+        dif_spark (SparkSession): Active Spark session.
+        df_tbl (Row): Metadata row containing table synchronization details.
+        lg (logging.Logger): Logger object for logging errors and info messages.
+    Returns:
+        Optional[DataFrame]: DataFrame containing target table columns and metadata,
+                             or None if the table does not exist.
+    """
+    query_str = ""
+    try:
+        # Load clustering columns
+        target_table_name = f"{df_tbl.target_catalog}.{df_tbl.target_schema}.{df_tbl.target_table}"
+        df_cluster_cols = load_target_table_cluster_columns(dif_spark, target_table_name, lg)
+        if df_cluster_cols:
+            quoted_col = func.when(func.col("tgt_cluster_column_name").isNotNull() & (func.col("tgt_cluster_column_name") != ""), func.col("tgt_cluster_column_name")).otherwise(func.lit(None))
+            df_cluster_cols = df_cluster_cols.withColumn("tgt_cluster_column_name", quoted_col)
+
+        # Query to retrieve target table columns and primary key details
+        query_str = df_tbl.target_table_metadata_query.format(target_catalog=df_tbl.target_catalog,
+                                                              target_schema=df_tbl.target_schema,
+                                                              target_table=df_tbl.target_table)
+        df_tgt = exec_query(dif_spark, {}, query_str, lg)
+
+        # Return None if no columns are found
+        if not df_tgt.head(1):
+            return None
+
+        # escape column names in a pair of backticks
+        ## quoted_col = func.when(func.col("tgt_column_name").isNotNull() & (func.col("tgt_column_name") != ""), func.concat(func.lit("`"), func.col("tgt_column_name"), func.lit("`"))).otherwise(func.lit(None))
+        quoted_col = func.when(
+            func.col("tgt_column_name").isNotNull() & (func.col("tgt_column_name") != ""),
+            func.col("tgt_column_name")).otherwise(func.lit(None))
+        df_tgt = df_tgt.withColumn("tgt_column_name", quoted_col)
+
+        # If clustering columns exist, join with target table columns
+        if df_cluster_cols:
+            df_tgt_tbl_cols = df_tgt.join(df_cluster_cols, df_tgt["tgt_column_name"] == df_cluster_cols["tgt_cluster_column_name"], how="left")
+        else:
+            # Add empty clustering column fields if no clustering columns exist
+            df_tgt_tbl_cols = df_tgt.withColumn("tgt_cluster_column_name", func.lit(None).cast("String")).withColumn("tgt_cluster_column_position", func.lit(None).cast("Integer"))
+
+        # Return ordered DataFrame by column position
+        df_tgt_tbl_cols = df_tgt_tbl_cols.orderBy(func.col("tgt_column_position")).cache()
+        df_tgt_tbl_cols.count()  ## force caching
+        return df_tgt_tbl_cols
+    except Exception as err_text:
+        function_name = inspect.currentframe().f_code.co_name
+        if lg:
+            lg.error(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        else:
+            print(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        return None
+
+
+def build_column_map(df_tbl2sync: Row, df_src: DataFrame, df_tgt: DataFrame, lg: logging.Logger = None) -> Optional[
+    DataFrame]:
+    """
+    Builds a column mapping DataFrame by joining source and target table structures.
+    Args:
+        # dif_spark (SparkSession): Active Spark session.
+        df_tbl2sync (Row): Metadata row containing table synchronization details.
+        df_src (DataFrame): Source table columns as a DataFrame.
+        df_tgt (DataFrame): Target table columns as a DataFrame.
+        lg (logging.Logger): Logger instance for warnings and messages.
+    Returns:
+        Optional[DataFrame]: DataFrame containing column mappings, or None if target table is missing.
+    """
+
+    ## columns that make up df_column_map
+    required_cols = {"src_column_name", "src_column_position", "src_data_type", "src_null_status", "src_pk_column_name", "src_pk_column_position", "tgt_data_type", "tgt_null_status", "src_column_comment", "tgt_column_name", "tgt_column_position", "tgt_pk_column_name", "tgt_pk_column_position", "tgt_cluster_column_name", "tgt_cluster_column_position", "dml_action", "src_column_expression"}
+
+    try:
+        # Perform full join between source and target columns
+        df_column_map = (
+            df_src.join(df_tgt, on=[df_src["src_column_name"] == df_tgt["tgt_column_name"]], how="full")
+            .orderBy(func.col("tgt_column_position"))
+            .withColumn("src_column_expression", func.lit(None).cast("String"))
+        )
+
+        # Process computed columns if defined
+        if df_tbl2sync.computed_column:
+            computed_columns = json.loads(df_tbl2sync.computed_column)
+            if computed_columns:
+                expr_conditions = func.when(func.lit(False), func.lit(None))  # Initialize empty condition
+                alias_conditions = func.when(func.lit(False), func.lit(None))
+                pos_conditions = func.when(func.lit(False), func.lit(None))
+
+                for computed_col in computed_columns:
+                    tgt_col = computed_col["tgt_column"]
+                    src_expr = computed_col["src_column_expression"]
+
+                    expr_conditions = expr_conditions.when(func.col("tgt_column_name") == func.lit(tgt_col),
+                                                           func.lit(src_expr))
+                    alias_conditions = alias_conditions.when(func.col("tgt_column_name") == func.lit(tgt_col),
+                                                             func.lit(tgt_col))
+                    pos_conditions = pos_conditions.when(func.col("tgt_column_name") == func.lit(tgt_col),
+                                                         func.col("tgt_column_position"))
+
+                df_column_map = (
+                    df_column_map
+                    .withColumn("src_column_expression", expr_conditions.otherwise(func.col("src_column_expression")))
+#                    .withColumn("src_column_alias", alias_conditions.otherwise(func.col("src_column_alias")))
+                    .withColumn("src_column_position", pos_conditions.otherwise(func.col("src_column_position")))
+                    .withColumn("src_column_name",
+                                func.when(func.col("src_column_expression").isNotNull(), alias_conditions).otherwise(
+                                    func.col("src_column_name")))
+
+                )
+
+        df_column_map = df_column_map.cache()
+        df_column_map.count()  ## force caching
+
+        # Schema evolution check: Identify missing columns in the target
+        missing_columns = df_column_map.filter(
+            func.col("src_column_name").isNotNull() & func.col("tgt_column_name").isNull()
+        ).orderBy(func.col("src_column_position")).select("src_column_name").collect()
+
+        if missing_columns:
+            missing_columns_str = ", ".join(row.src_column_name for row in missing_columns)
+            if lg:
+                lg.warning(
+                    f"\nColumn(s): {missing_columns_str} in {df_tbl2sync.source_schema}.{df_tbl2sync.source_table} "f"not found in {df_tbl2sync.target_catalog}.{df_tbl2sync.target_schema}.{df_tbl2sync.target_table}")
+            else:
+                print(
+                    f"\nColumn(s): {missing_columns_str} in {df_tbl2sync.source_schema}.{df_tbl2sync.source_table} "f"not found in {df_tbl2sync.target_catalog}.{df_tbl2sync.target_schema}.{df_tbl2sync.target_table}")
+
+        actual_cols = set(df_column_map.columns)
+        if not required_cols.issubset(actual_cols):
+            function_name = inspect.currentframe().f_code.co_name
+            missing_cols = required_cols - actual_cols
+            if lg:
+                lg.error(f"\nError in {function_name}: {missing_cols} column(s) not found in dataframe df_column_map!")
+            else:
+                print(f"\nError in {function_name}: {missing_cols} column(s) not found in dataframe df_column_map!")
+            return None
+
+        return df_column_map
+    except Exception as err_text:
+        function_name = inspect.currentframe().f_code.co_name
+        if lg:
+            lg.error(f"Error in {function_name}: {err_text}")
+        else:
+            print(f"Error in {function_name}: {err_text}")
+        return None
+
+
+def get_target_table_timestamp(dif_spark: SparkSession, df_tbl2sync: Row, sync_rec: dict, lg: logging.Logger = None) -> bool:
+    """
+    Retrieves and adjusts target table timestamps for data synchronization.
+    Args:
+        dif_spark (SparkSession): Active Spark session
+        df_tbl2sync (Row): Row object containing table synchronization metadata
+        sync_rec (dict): Dictionary to store timestamps and load type
+        lg (logging.Logger): Logger for logging errors and information
+    Returns:
+        bool: True if successful, False otherwise
+    """
+    try:
+        # If no timestamp expression and query, it's a wipeNload
+        if df_tbl2sync.timestamp_expression is None and df_tbl2sync.timestamp_query is None:
+            sync_rec['load_type'] = 'wipeNload'
+            return True
+
+        # Default to append load type
+        sync_rec['load_type'] = 'append'
+
+        # Read existing timestamp values
+        if not read_timestamp_value(dif_spark, df_tbl2sync, sync_rec, lg):
+            lg.error(f"Failed to read timestamp values for table {df_tbl2sync.target_catalog}.{df_tbl2sync.target_schema}.{df_tbl2sync.target_table}")
+            return False
+
+        # Process timestamps and apply adjustments if needed
+        for column_name in ["target_timestamp1", "target_timestamp2"]:
+            data_column = sync_rec.get(column_name)
+            if data_column is not None:
+                timestamp = data_column
+                # Apply timestamp adjustment if specified
+                if df_tbl2sync.timestamp_adjustment_minutes:
+                    # Handle date-only format (YYYYMMDD)
+                    if re.match(r'^\d{8}$', data_column):
+                        timestamp += '000000'  # Append zeros for time component
+
+                    # Adjust the timestamp
+                    adjusted_dt = datetime.strptime(timestamp, "%Y%m%d%H%M%S") - timedelta(
+                        minutes=abs(df_tbl2sync.timestamp_adjustment_minutes))
+                    adjusted_timestamp = adjusted_dt.strftime("%Y%m%d%H%M%S")
+
+                    # If original was date-only, truncate back
+                    if re.match(r'^\d{8}$', data_column):
+                        adjusted_data_column = adjusted_timestamp[:8]
+                    else:
+                        adjusted_data_column = adjusted_timestamp
+                else:
+                    adjusted_data_column = timestamp
+            else:
+                # No timestamp available
+                timestamp = None
+                adjusted_data_column = None
+
+            # Update data dictionary
+            sync_rec[column_name] = timestamp
+            sync_rec["adjusted_" + column_name] = adjusted_data_column
+        return True
+    except Exception as err_text:
+        function_name = inspect.currentframe().f_code.co_name
+        if lg:
+            lg.error(f"Error in {function_name}: {err_text}")
+        else:
+            print(f"Error in {function_name}: {err_text}")
+        return False
+
+
+def sync_liquid_cluster(dif_spark: SparkSession, df_tbl2sync: Row, df_column_map: Optional[DataFrame], lg: Optional[logging.Logger] = None,) -> bool:
+    """
+    Synchronize the table's liquid cluster definition with metadata rules.
+
+    Rules:
+      1. If df_tbl2sync.liquid_cluster_expression == '_AUTO_' or empty/null:
+            -> ALTER TABLE ... CLUSTER BY AUTO
+      2. If df_tbl2sync.liquid_cluster_expression != "_AUTO_" and non-empty/non-null:
+            - Extract ordered column list from liquid_cluster_expression
+            - Extract ordered tgt_cluster_column_name list from df_column_map
+            - If names & order do match (after normalization):
+                  -> ALTER TABLE ... CLUSTER BY (<expression>)
+    Returns:
+        bool: True if successful, False otherwise.
+    """
+    table_name = f"{df_tbl2sync.target_catalog}.{df_tbl2sync.target_schema}.{df_tbl2sync.target_table}"
+    function_name = inspect.currentframe().f_code.co_name
+    query_str = ""
+
+    # normalize lc_expr for comparison
+    lc_expr = (df_tbl2sync.liquid_cluster_expression or "").strip().replace("`", "")
+    lc_expr = ", ".join(["`"+c.strip()+"`" for c in lc_expr.split(",") if c.strip()])
+
+    try:
+        if not lc_expr or lc_expr == "_AUTO_":
+            query_str = f"ALTER TABLE {table_name} CLUSTER BY NONE;"
+            exec_query(dif_spark, {}, query_str, lg)
+            query_str = f"ALTER TABLE {table_name} CLUSTER BY AUTO;"
+            exec_query(dif_spark, {}, query_str, lg)
+
+        if lc_expr:
+            # Get cluster columns from df_column_map (defined currently on the table)
+            lc_cols = get_cluster_columns_as_list(df_column_map, "", "asc", '`', "No").strip()
+            if not lc_cols or lc_expr != lc_cols:
+                # Mismatch
+                query_str = f"ALTER TABLE {table_name} CLUSTER BY ( {lc_expr} );"
+                exec_query(dif_spark, {}, query_str, lg)
+
+        return True
+
+    except Exception as err_text:
+        if lg:
+            lg.error(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        else:
+            print(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+
+        return False
+
+
+def build_where_clause_for_sync(df_tbl2sync: Row, sync_rec: dict, lg: logging.Logger = None) -> str:
+    """
+    Build a dynamic WHERE clause for SQL queries based on filter and timestamp expressions.
+    Args:
+        df_tbl2sync (Row): Row containing filter and timestamp expressions
+        sync_rec (dict): Dictionary containing timestamp values and load type
+        lg (logging.Logger): log file handle
+    Returns:
+        str: A dynamically built WHERE clause.
+    """
+    # Start with a default WHERE clause
+    where_clause = "WHERE 1=1"
+    try:
+        # Extract expressions
+        filter_expression = df_tbl2sync.filter_expression
+        timestamp_expression = df_tbl2sync.timestamp_expression
+
+        # Tokens for timestamp replacement
+        tokens = {
+            '{_tstmp_token1_}': sync_rec.get("adjusted_target_timestamp1"),
+            '{_tstmp_token2_}': sync_rec.get("adjusted_target_timestamp2")
+        }
+
+        # Append filter expression if available
+        if filter_expression:
+            where_clause += f" and {filter_expression}"
+
+        # Handle timestamp expression for merge load types
+        if timestamp_expression and any(value is not None for value in tokens.values()):
+            # Replace tokens with actual timestamp values
+            for token, value in tokens.items():
+                if token in timestamp_expression and value is not None:
+                    timestamp_expression = timestamp_expression.replace(token, str(value))
+
+            # Append timestamp expression if it's still valid
+            if timestamp_expression:
+                where_clause += f" AND {timestamp_expression}"
+        return where_clause
+    except Exception as err_text:
+        function_name = inspect.currentframe().f_code.co_name
+        if lg:
+            lg.error(f"Function: {function_name} Error: {err_text}")
+        else:
+            print(f"Function: {function_name} Error: {err_text}")
+        return where_clause
+
+
+def get_source_table_timestamp(dif_spark: SparkSession, jdbc_options: dict, df_tbl2sync: Row, sync_rec: dict, lg: logging.Logger = None) -> bool:
+    """
+    Retrieves source system timestamps based on a provided timestamp query.
+
+    Args:
+        dif_spark (SparkSession): Active Spark session.
+        jdbc_options (dict): JDBC options for the source connection.
+        df_tbl2sync (Row): Row containing table synchronization metadata.
+        sync_rec (dict): Dictionary to store the fetched source timestamps.
+        lg (logging.Logger): Logger for logging errors and information.
+
+    Returns:
+        bool: True if successful, False otherwise.
+    """
+    # Prepare the timestamp query
+    query_str = df_tbl2sync.timestamp_query.strip()
+    try:
+
+        # Append source table if the query ends with 'from'
+        if query_str.lower().endswith(" from"):
+            query_str += f' {df_tbl2sync.source_schema}."{df_tbl2sync.source_table}"'
+
+        # Execute the query
+        df_source = exec_query(dif_spark, jdbc_options, query_str, lg)
+        first_row = df_source.head(1)
+        if first_row:
+            row = first_row[0]
+            sync_rec['source_timestamp1'] = str(row[0]) if row[0] is not None else None
+            sync_rec['source_timestamp2'] = str(row[1]) if row[1] is not None else None
+        else:
+            sync_rec['source_timestamp1'] = None
+            sync_rec['source_timestamp2'] = None
+        return True
+    except Exception as err_text:
+        function_name = inspect.currentframe().f_code.co_name
+        if lg:
+            lg.error(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        else:
+            print(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        return False
+
+
+def get_operation_metrics_on_target_table(dif_spark: SparkSession, target_table_name: str, metric_filter: Optional[str] = None, lg: logging.Logger = None) -> dict:
+    """
+    Retrieves the latest operation metrics from a Delta table based on load type.
+    Args:
+        dif_spark (SparkSession): Active Spark session
+        target_table_name (str): Name of the Delta table
+        metric_filter (str): Optional filter
+        lg (logging.Logger): log file handle
+    Returns:
+        dict: Dictionary containing the operation metrics of the latest relevant operation.
+    """
+    try:
+        if not metric_filter:
+            operation_filter = "operation IN ('WRITE', 'CREATE TABLE AS SELECT', 'DELETE', 'MERGE')"
+        else:
+            operation_filter = f"operation in ('{metric_filter}')"
+
+        # Load Delta Table
+        tgt_table_name = DeltaTable.forName(dif_spark, target_table_name)
+
+        # Retrieve the latest operation matching the filter
+        last_operation = (tgt_table_name.history().filter(operation_filter).orderBy("version", ascending=False).select(
+            "operationMetrics").first())
+        # Handle case where no matching operation is found
+        if last_operation is None:
+            return {}
+        return last_operation["operationMetrics"]
+    except Exception as err_text:
+        function_name = inspect.currentframe().f_code.co_name
+        if lg:
+            lg.error(f"Function: {function_name} Error: {err_text}")
+        else:
+            print(f"Function: {function_name} Error: {err_text}")
+        return {}
+
+
+# def build_select_list_for_sync(df_column_map: DataFrame) -> str:
+#     """
+#     Builds a SELECT list combining main and computed columns for SQL queries.
+#     The function constructs a comma-separated list of source columns and computed expressions
+#     with aliases, suitable for building dynamic SQL SELECT statements.
+#     Args:
+#         df_column_map (DataFrame): DataFrame containing column mapping information.
+#     Returns:
+#         str: A comma-separated string of columns for the SELECT list,
+#              or an empty string if no columns are available.
+#     """
+#     # Return empty string if DataFrame is None or empty
+#     if df_column_map is None or df_column_map.rdd.isEmpty():
+#         return ""
+#
+#     try:
+#         filter_condition = func.col("tgt_column_name").isNotNull() & (func.col("src_column_name").isNotNull())
+#         order_by = "tgt_column_position"
+#         src_columns = build_column_clause(df_column_map, "src_column_name", None, filter_condition, order_by, "asc",
+#                                           "src", "", '"', "Yes")
+#
+#         filter_condition = func.col("tgt_column_name").isNotNull() & func.col("src_column_expression").isNotNull()
+#         # columns in computed_column must be individually quoted if they contain a special character
+#         # e.g., "src_column_expression": '(src.MANDT || src.\"/SAPF15/STATUS\")'
+#         computed_columns = build_column_clause(df_column_map, "src_column_expression", None, filter_condition, order_by,
+#                                                "asc", "", "", '"', "Yes")
+#         if src_columns and computed_columns:
+#             return f"{src_columns}, {computed_columns}"
+#         elif src_columns and not computed_columns:
+#             return f"{src_columns}"
+#         else:
+#             return ""
+#     except Exception as err_text:
+#         function_name = inspect.currentframe().f_code.co_name
+#         print(f"{function_name}: Error: {err_text}")
+#         return ""
+
+
+def run_post_sync_sql(dif_spark: SparkSession, df_tbl2sync: Row, lg: logging.Logger = None) -> bool:
+    """
+    Run SQL query (optional) after table synchronization completes
+    Args:
+        dif_spark (SparkSession): Active Spark session
+        df_tbl2sync (Row): Row containing table synchronization metadata
+        lg (logging.Logger): Logger for logging errors and information
+    Returns:
+        bool: True if successful, False otherwise.
+    """
+
+    ## run post sync sql if any
+    target_table_name = f"{df_tbl2sync.target_catalog}.{df_tbl2sync.target_schema}.{df_tbl2sync.target_table}"
+    try:
+        if df_tbl2sync.post_sync_sql:
+            start_datetime = datetime.now().isoformat()
+            exec_query(dif_spark, {}, df_tbl2sync.post_sync_sql, lg)
+            operation_metrics = get_operation_metrics_on_target_table(dif_spark, target_table_name, None, lg)
+            if operation_metrics:
+                post_sync_sql_metrics = operation_metrics.copy()
+                post_sync_sql_metrics["target_object_name"] = target_table_name  ## to help parse the log
+                post_sync_sql_metrics_str = json.dumps(post_sync_sql_metrics, indent=4, sort_keys=True)
+                lg.info(f"Post-sync SQL for {target_table_name} completed: post_sync_sql_time_in_minutes {round((datetime.now() - datetime.fromisoformat(start_datetime)).total_seconds() / 60, 2)}")
+                lg.info(f"Post-sync SQL Metrics: {post_sync_sql_metrics_str}")
+        return True
+    except Exception as err_text:
+        function_name = inspect.currentframe().f_code.co_name
+        if lg:
+            lg.error(f"Function: {function_name} Error: {err_text}")
+        else:
+            print(f"Function: {function_name} Error: {err_text}")
+        return False
+
+
+def sync_table_data(dif_spark: SparkSession, jdbc_options: dict, df_tbl2sync: Row, df_column_map: DataFrame, sync_rec: dict, lg: logging.Logger = None) -> bool:
+    """
+    Read and write data from a source table to a target table
+    Args:
+        dif_spark (SparkSession): Active Spark session
+        jdbc_options (dict): JDBC options for the source connection
+        df_tbl2sync (Row): Row containing table synchronization metadata
+        df_column_map (DataFrame): DataFrame containing column mapping information
+        sync_rec (dict): Dictionary to store the fetched source timestamps
+        lg (logging.Logger): Logger for logging errors and information
+    Returns:
+        bool: True if successful, False otherwise
+    """
+
+    offset_value = 0
+    write_end_time = None
+    target_table_name = f"{df_tbl2sync.target_catalog}.{df_tbl2sync.target_schema}.{df_tbl2sync.target_table}"
+    try:
+        select_column_list = get_src_columns_as_list(df_column_map, "src")
+        add_columns = get_src_additional_columns_as_list(df_column_map, "", "asc", '', "Yes")
+        if add_columns and add_columns.strip():
+            select_column_list += ", " + add_columns.strip()
+
+        where_clause = build_where_clause_for_sync(df_tbl2sync, sync_rec, lg)
+        sync_rec['filter_expression'] = where_clause
+
+        pk_key_columns = get_src_pkey_columns_as_list(df_column_map, "src", "asc", '"', "No")
+        order_by_clause = f"order by {pk_key_columns}" if len(pk_key_columns) != 0 else ""
+
+        ## override load_type if specified
+        sync_rec['load_type'] = df_tbl2sync.load_type if df_tbl2sync.load_type == 'wipeNload' else sync_rec['load_type']
+
+        ## get record count from source table
+        query_str = f'select count(*) as record_count from {df_tbl2sync.source_schema}."{df_tbl2sync.source_table}"'
+        df_count = exec_query(dif_spark, jdbc_options, query_str, lg)
+        if not df_count.isEmpty():
+            row_data = df_count.collect()
+            sync_rec['src_table_record_count'] = row_data[0][0]
+
+        ## truncate target table to wipe and load data
+        if sync_rec['load_type'] == 'wipeNload':
+            trunc_query = f"truncate table {target_table_name}"
+            exec_query(dif_spark, {}, trunc_query, lg)
+
+        ## start read loop
+        read_count = df_tbl2sync.batch_size
+        while read_count == df_tbl2sync.batch_size and sync_rec['load_type'] in ('wipeNload', 'append'):
+            limit_clause = f'limit {df_tbl2sync.batch_size} offset {offset_value} '
+            read_query = f'select {select_column_list} from {df_tbl2sync.source_schema}."{df_tbl2sync.source_table}" as src ' + \
+                         f'{where_clause} ' + \
+                         f'{order_by_clause} ' + \
+                         f'{limit_clause}'
+##            print(f"LOAD TYPE: {sync_rec['load_type']}, READ QUERY: {read_query}")
+
+            read_start_time = datetime.now().isoformat()
+            if sync_rec['sync_start_time'] is None:
+                sync_rec['sync_start_time'] = read_start_time
+
+            ## read data from source table
+            df_source = exec_query(dif_spark, jdbc_options, read_query, lg)
+
+            if read_count > 0:
+                if df_tbl2sync.partition_expression:        ## when delta table is paritioned
+                    df_source.write.format("delta").mode("append").partitionBy(
+                        f"{df_tbl2sync.partition_expression}").option("mergeSchema", "true").saveAsTable(target_table_name)
+                else:                                       ## when delta table is not paritioned
+                    df_source.write.format("delta").mode("append").option("mergeSchema", "true").saveAsTable(target_table_name)
+
+                write_end_time = datetime.now().isoformat()
+                operation_metrics = get_operation_metrics_on_target_table(dif_spark, target_table_name, None, lg)
+
+                ## update insert count
+                inserted_count = int(operation_metrics["numOutputRows"])
+                read_count = inserted_count
+                sync_rec['records_read'] += read_count
+                sync_rec['records_inserted'] += inserted_count
+
+                batch_duration_in_minutes = round((datetime.fromisoformat(write_end_time) - datetime.fromisoformat(read_start_time)).total_seconds() / 60, 2)
+
+                log_record = f"\nSource Object Name: {sync_rec['source_object_name']}\nTarget Object Name: {sync_rec['target_object_name']}\nLoad Type: {sync_rec['load_type']}\nFilter Expression: {sync_rec['filter_expression']}\nTimestamp Adjustment in Minutes: {df_tbl2sync.timestamp_adjustment_minutes}\nDeltaTable Timestamp1: {sync_rec['target_timestamp1']}\nAdjusted DeltaTable Timestamp1: {sync_rec['adjusted_target_timestamp1']}\nDeltaTable Timestamp2: {sync_rec['target_timestamp2']}\nAdjusted DeltaTable Timestamp2: {sync_rec['adjusted_target_timestamp2']}\nBatch Size: {df_tbl2sync.batch_size}\nOffset Value: {offset_value}\nRead Start: {read_start_time}\nWrite End: {write_end_time}\nDuration in Minutes: {batch_duration_in_minutes}\nRecords Read: {read_count}\nOperation Metrics: " + json.dumps(operation_metrics, indent=4, sort_keys=True)
+                lg.info(log_record)
+                offset_value += read_count
+
+        if write_end_time:
+            sync_rec['sync_end_time'] = write_end_time
+            sync_rec['sync_time_in_minutes'] = round((datetime.fromisoformat(sync_rec['sync_end_time']) - datetime.fromisoformat(sync_rec['sync_start_time'])).total_seconds() / 60, 2)
+        return True
+    except Exception as err_text:
+        function_name = inspect.currentframe().f_code.co_name
+        if lg:
+            lg.error(f"Function: {function_name} Error: {err_text}")
+        else:
+            print(f"Function: {function_name} Error: {err_text}")
+        return False
+
+
+def load_data_from_source_system(dif_spark: SparkSession, jdbc_options: dict, df_tbl2sync: Row, sync_rec: dict, lg: logging.Logger = None) -> bool:
+    """
+    Wrapper function to load data from source table to target table
+    Args:
+        dif_spark (SparkSession): Active Spark session.
+        jdbc_options (dict): JDBC options for the source connection.
+        df_tbl2sync (Row): Row containing table synchronization metadata.
+        sync_rec (dict): Dictionary to store the fetched source timestamps.
+        lg (logging.Logger): Logger for logging errors and information.
+    Returns:
+        bool: True if successful, False otherwise.
+    """
+    df_src = None
+    df_tgt = None
+    df_column_map = None
+    try:
+        # Load metadata for source table
+        df_src = load_source_table_columns(dif_spark, jdbc_options, df_tbl2sync, lg)
+        if not df_src:
+            return False
+
+        # Check and create target table if needed
+        is_table_created = check_and_create_target_table(dif_spark, jdbc_options, df_tbl2sync, df_src, sync_rec, lg)
+        if is_table_created == 'No':
+            return False
+
+        # Load target table columns
+        df_tgt = load_target_table_columns(dif_spark, df_tbl2sync, lg)
+        if df_tgt is None:
+            return False  # Return None if the target table does not exist
+
+        # add audit columns to target data frame
+        audit_cols = json.loads(df_tbl2sync.audit_columns)
+        df_audit = dif_spark.createDataFrame(audit_cols)
+        df_tgt = (
+            df_tgt
+            .join(df_audit.select("tgt_column", "dml_action"),  # only include needed column(s)
+                  df_tgt["tgt_column_name"] == df_audit["tgt_column"],
+                  "left")
+            .drop(df_audit["tgt_column"])  # optional: remove duplicate join key
+        )
+
+        # Build a column map of source and target columns
+        df_column_map = build_column_map(df_tbl2sync, df_src, df_tgt, lg)
+        if df_column_map is None:
+            return False
+
+        if not get_target_table_timestamp(dif_spark, df_tbl2sync, sync_rec, lg):
+            return False
+
+        ## read current timestamps from source system
+        if df_tbl2sync.timestamp_query:
+            if not get_source_table_timestamp(dif_spark, jdbc_options, df_tbl2sync, sync_rec, lg):
+                return False
+
+        ## sync data
+        if not sync_table_data(dif_spark, jdbc_options, df_tbl2sync, df_column_map, sync_rec, lg):
+            return False
+
+        ## update timestamps
+        if df_tbl2sync.timestamp_expression is not None or df_tbl2sync.timestamp_query is not None:
+            if not write_timestamp_value(dif_spark, df_tbl2sync, sync_rec, lg):
+                return False
+
+        sync_liquid_cluster(dif_spark, df_tbl2sync, df_column_map, lg)
+
+        if not dedup_target_table(dif_spark, df_tbl2sync, df_column_map, lg):
+            return False
+
+        if df_tbl2sync.post_sync_sql:
+            run_post_sync_sql(dif_spark, df_tbl2sync, lg)
+
+        ## get record count from target table
+        query_str = f"select count(*) as record_count from {df_tbl2sync.target_catalog}.{df_tbl2sync.target_schema}.{df_tbl2sync.target_table}"
+        df_count = exec_query(dif_spark, {}, query_str, lg)
+        if not df_count.isEmpty():
+            row_data = df_count.collect()
+            sync_rec['tgt_table_record_count'] = row_data[0][0]
+
+        sync_summary = "Sync Summary: " + json.dumps(sync_rec, indent=4, sort_keys=True)
+        lg.info(sync_summary)
+
+##        print(f"Sync Summary: {sync_rec}")
+
+        return True
+    except Exception as err_text:
+        print(f"Error: {err_text}")
+        return False
+    finally:
+        df_src.unpersist() if df_src else None
+        df_tgt.unpersist() if df_tgt else None
+        df_column_map.unpersist() if df_column_map else None
+
+
+def setup_logging(logtype: str, logfile_prefix: str, log_dir: str, fq_log_filename: str) -> Union[
+    tuple[None, None], tuple[Logger, Union[FileHandler, Handler]]]:
+    """
+    Set up logging for a Databricks pipeline.
+    Args:
+        logtype (str): Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL)
+        logfile_prefix (str): Prefix for the log file name
+        log_dir (str): directory of log file
+        fq_log_filename (str): fully qualified log file name
+    Returns:
+        tuple: Logger instance and FileHandler
+    """
+    try:
+        # Validate log level
+        valid_logtypes = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
+        if logtype not in valid_logtypes:
+            raise ValueError(f"Invalid logtype: {logtype}. Valid options: {valid_logtypes}.")
+
+        if os.path.exists(fq_log_filename):
+            os.remove(fq_log_filename)
+
+        # Ensure log directory exists
+        os.makedirs(log_dir, exist_ok=True)
+
+        # Set up logger
+        logger_name = f"{logfile_prefix}"
+        logger = logging.getLogger(logger_name)
+
+        # Prevent duplicate handlers
+        if not logger.handlers:
+            logger.setLevel(getattr(logging, logtype))
+            logger.propagate = False
+
+            # Create file handler
+            file_handler = logging.FileHandler(fq_log_filename, mode='a')
+            formatter = logging.Formatter(
+                'Datetime: %(asctime)s | Level: %(levelname)s | Function: %(funcName)s | Line#: %(lineno)d | Message: %(message)s'
+            )
+            file_handler.setFormatter(formatter)
+            logger.addHandler(file_handler)
+        else:
+            file_handler = logger.handlers[0]  # Retrieve existing handler
+            print(f"Logger {logger_name} already has a handler. File handler {file_handler}, Logging to {fq_log_filename}.")
+        return logger, file_handler
+    except Exception as err_text:
+        function_name = inspect.currentframe().f_code.co_name
+        print(f"Function: {function_name} Error: {err_text}")
+        return None, None
+
+
+def validate_source_system_table_data(json_str: str, lg: logging.Logger = None):
+    """
+    Validate if the provided JSON string can be parsed.
+    Args:
+        json_str (str): JSON string to be validated.
+        lg (logging.Logger): Logger for logging errors.
+    Returns:
+        Union[str, Exception]:
+            - Returns an empty string "" if validation passes.
+            - Returns the Exception object if a parsing error occurs.
+    """
+    try:
+        # Validate JSON only if json_str is provided
+        if json_str:
+            json.loads(json_str)
+        return ""  # No errors found
+    except json.JSONDecodeError as err_text:
+        function_name = inspect.currentframe().f_code.co_name
+        if lg:
+            lg.error(f"Function: {function_name} Error: {err_text}")
+        else:
+            print(f"Function: {function_name} Error: {err_text}")
+        return err_text
+    except TypeError as err_text:
+        function_name = inspect.currentframe().f_code.co_name
+        if lg:
+            lg.error(f"Function: {function_name} Error: {err_text}")
+        else:
+            print(f"Function: {function_name} Error: {err_text}")
+        return err_text
+
+
+def vacuum_and_optimize(dif_spark, df_tbl2sync: Row, lg: logging.Logger = None) -> bool:
+    """
+    Executes housekeeping tasks (OPTIMIZE and VACUUM) on the specified table.
+    Args:
+        dif_spark (SparkSession): Active Spark session
+        df_tbl2sync (Row): Row containing table synchronization metadata
+        lg (logging.Logger): Logger for logging task status and errors
+    Returns:
+        bool: True if tasks completed successfully, False otherwise
+    """
+    target_table_name = f"{df_tbl2sync.target_catalog}.{df_tbl2sync.target_schema}.{df_tbl2sync.target_table}"
+    liquid_cluster_expression = (df_tbl2sync.liquid_cluster_expression or "").strip()
+    query_str = ""
+    try:
+        query_str = df_tbl2sync.target_table_exists_query.format(target_catalog=df_tbl2sync.target_catalog,
+                                                                       target_schema=df_tbl2sync.target_schema,
+                                                                       target_table=df_tbl2sync.target_table)
+        table_exists = target_object_exists(dif_spark, query_str, lg)
+        if table_exists == 1:
+            query_str = f"""OPTIMIZE {target_table_name} {'FULL' if (liquid_cluster_expression and liquid_cluster_expression.upper() != '_AUTO_') else ''}
+"""
+            # Run OPTIMIZE
+            start_datetime = datetime.now().isoformat()
+            exec_query(dif_spark, {}, query_str, lg)
+            if lg:
+                lg.info(f"OPTIMIZE for {target_table_name} completed: optimize_time_in_minutes {round((datetime.now() - datetime.fromisoformat(start_datetime)).total_seconds() / 60, 2)}")
+
+            # Prepare and run VACUUM
+            query_str = f"VACUUM {target_table_name} RETAIN 24 HOURS"
+            start_datetime = datetime.now().isoformat()
+            exec_query(dif_spark, {}, query_str, lg)
+            if lg:
+                lg.info(f"VACUUM for {target_table_name} completed: vacuum_time_in_minutes {round((datetime.now() - datetime.fromisoformat(start_datetime)).total_seconds() / 60, 2)}")
+        return True
+    except Exception as err_text:
+        function_name = inspect.currentframe().f_code.co_name
+        if lg:
+            lg.error(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        else:
+            print(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        return False
+
+
+def dedup_target_table(dif_spark: SparkSession, df_tbl2sync: Row, df_column_map, lg: logging.Logger = None) -> bool:
+    """
+    Remediates duplicate records in a Delta table based on primary key columns and timestamps.
+    Args:
+        dif_spark (SparkSession): Active Spark session
+        df_tbl2sync (Row): Row containing table synchronization metadata
+        df_column_map (DataFrame): DataFrame containing column mapping information.
+        lg (logging.Logger): Logger for logging task status and errors
+    Returns:
+        bool: True if deduplication was successful, False otherwise
+    """
+    query_str = ""
+    target_table_name = f"{df_tbl2sync.target_catalog}.{df_tbl2sync.target_schema}.{df_tbl2sync.target_table}"
+    dup_view_name = f"{df_tbl2sync.target_table}_dupkeys"
+    try:
+        # comma-separated list of primary key columns with a "tgt" prefix
+        pk_key_columns = get_tgt_pkey_columns_as_list(df_column_map, "tgt", "asc", '`', "No")
+
+        # build a join clause on primary key columns to dedup data.
+        # "dup" prefix represents table with duplicate rows and "tgt" prefix represents table to be deduped.
+        pkey_join_clause = get_pkey_columns_as_join(df_column_map, "tgt", "dup", "asc", '`', "No")
+
+        # since audit columns are created on the target table, dml_action will be non-empty (NOT NULL)
+        audit_columns = get_audit_columns_as_list(df_column_map, "tgt", "asc", "insert", '`', "No")
+
+        # build a join clause on audit columns. filter_by and order_by are set above
+        audit_column_join = get_audit_columns_as_join(df_column_map, "tgt", "dup", "asc", "insert", '`', "No")
+
+        if not pk_key_columns:
+            if lg:
+                lg.info("No primary key columns exist for table {table_name} for deduplication.")
+            else:
+                print("No primary key columns exist for table {table_name} for deduplication.")
+            return True  # No keys to deduplicate on
+
+        # Step 1: Create temporary view with duplicate rows
+        query_str = f"""
+            CREATE OR REPLACE TEMPORARY VIEW {dup_view_name} AS
+            SELECT dups.*
+            FROM (
+                SELECT {pk_key_columns}, {audit_columns}, ROW_NUMBER() OVER (PARTITION BY {pk_key_columns} ORDER BY {audit_columns} DESC) AS rn
+                FROM {target_table_name} AS tgt
+            ) AS dups
+            WHERE dups.rn > 1
+        """
+        start_datetime = datetime.now().isoformat()
+##        print(f"Query: {query_str}")
+        lg.info(f"Deduplication for {target_table_name} started.")
+        exec_query(dif_spark, {}, query_str, lg)
+
+        # Step 2: Count duplicates
+        query_str = f"SELECT COUNT(*) FROM {dup_view_name}"
+        df = exec_query(dif_spark, {}, query_str, lg)
+        row = df.first() if df else None
+        dup_count = row[0] if row is not None else 0
+
+        # Step 3: Delete duplicate records
+        if dup_count > 0:
+            query_str = f"""DELETE FROM {target_table_name} AS tgt
+                WHERE EXISTS (
+                    SELECT 1 FROM {dup_view_name} AS dup
+                    WHERE {pkey_join_clause}""" + (f""" AND {audit_column_join}""" if len(audit_column_join) > 0 else "") + ")"
+##            print(f"Query: {query_str}")
+            exec_query(dif_spark, {}, query_str, lg)
+
+        # Step 4: Drop temporary view
+        query_str = f"DROP VIEW IF EXISTS {dup_view_name}"
+        exec_query(dif_spark, {}, query_str, lg)
+        if lg:
+            lg.info(f"Deduplication for {target_table_name} completed: dedup_time_in_minutes {round((datetime.now() - datetime.fromisoformat(start_datetime)).total_seconds() / 60, 2)}")
+        else:
+            print(f"Deduplication for {target_table_name} completed: dedup_time_in_minutes {round((datetime.now() - datetime.fromisoformat(start_datetime)).total_seconds() / 60, 2)}")
+
+        # Step 5: Log deduplication metrics
+        metric_filter = 'DELETE'
+        operation_metrics = get_operation_metrics_on_target_table(dif_spark, target_table_name, metric_filter, lg)
+
+        if operation_metrics:
+            dedup_metrics = operation_metrics.copy()
+            dedup_metrics["target_object_name"] = target_table_name  ## to help parse the log
+            dedup_metrics_str = json.dumps(dedup_metrics, indent=4, sort_keys=True)
+            if lg:
+                lg.info(f"Deduplication Metrics: {dedup_metrics_str}")
+        else:
+            if lg:
+                lg.info(f"Nothing to dedup or no {metric_filter} operation found in Delta table history.")
+        return True
+    except Exception as err_text:
+        function_name = inspect.currentframe().f_code.co_name
+        if lg:
+            lg.error(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        else:
+            print(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        return False
+
+
+def extract_sync_log_segments(log_path: str, log_regex_pattern: dict) -> list[str]:
+    """
+    Extracts log messages between "Sync started for table" and "Sync completed for table"
+    Args:
+        log_path (str): logfile path and name
+        log_regex_pattern (dict): A dictionary of pre-defined regex patterns used in the log file
+    Returns:
+        list: A list of strings that match log_regex_pattern
+    """
+    segments = []
+    current = []
+    in_block = False
+
+    with open(log_path, "r", encoding="utf-8") as f:
+        for line in f:
+            if log_regex_pattern.get('sync_start') in line and in_block is False:
+                in_block = True
+                current = [line]
+            elif log_regex_pattern.get('sync_start') in line and in_block:      # previous log segment is incomplete
+                return segments
+            elif log_regex_pattern.get('sync_end') in line and in_block:
+                current.append(line)
+                segments.append("".join(current))
+                in_block = False
+                current = []
+            elif in_block:
+                current.append(line)
+
+            # elif log_regex_pattern.get('sync_end') in line and in_block:
+            #     current.append(line)
+            #     segments.append("".join(current))
+            #     in_block = False
+            # elif in_block:
+            #     current.append(line)
+
+    return segments
+
+
+def parse_sync_log_segment(segment: str, log_regex_pattern: dict) -> dict:
+    """
+    Parses the extracted log segment for pre-defined patterns and assembles a dictionary of pre-defined strings containing metrics
+    Args:
+        segment (str): segment from the log file pertaining to a table
+        log_regex_pattern (dict): A dictionary of pre-defined regex patterns used in the log file
+    Returns:
+        dict: A dictionary of strings containing pre-defined metrics
+    """
+    row = {}
+    # Table name
+    table_match = re.search(rf"{re.escape(log_regex_pattern.get('sync_start'))} ([\w\.]+)", segment)
+    table = table_match.group(1) if table_match else None
+    row["Target Table"] = table
+
+    # Sync Summary
+    sync_match = log_regex_pattern.get('sync_summary_re').search(segment)
+    if sync_match:
+        try:
+            sync = json.loads(sync_match.group(1))
+            row.update({
+                "Target Table": sync.get("target_object_name"),
+                "Target Timestamp1": sync.get("target_timestamp1"),
+                "Target Timestamp2": sync.get("target_timestamp2"),
+                "Target Adjusted Timestamp1": sync.get("adjusted_target_timestamp1"),
+                "Target Adjusted Timestamp2": sync.get("adjusted_target_timestamp2"),
+                "Error": sync.get("error"),
+                "Filter Expression": sync.get("filter_expression"),
+                "Load Type": sync.get("load_type"),
+                "Records Deleted": sync.get("records_deleted"),
+                "Records Inserted": sync.get("records_inserted"),
+                "Records Read": sync.get("records_read"),
+                "Records Updated": sync.get("records_updated"),
+                "Source Table": sync.get("source_object_name"),
+                "Source Timestamp1": sync.get("source_timestamp1"),
+                "Source Timestamp2": sync.get("source_timestamp2"),
+                "Sync Time (min)": sync.get("sync_time_in_minutes"),
+                "Source Table Record Count": sync.get("src_table_record_count"),
+                "Target Table Record Count": sync.get("tgt_table_record_count"),
+            })
+        except json.JSONDecodeError:
+            pass
+
+    # Times
+    opt_re = log_regex_pattern.get('optimize_time_re')
+    if opt_re:
+        opt = opt_re.search(segment)
+        if opt:
+            try:
+                row["Optimize Time (min)"] = float(opt.group(2))
+            except (ValueError, IndexError):
+                row["Optimize Time (min)"] = None
+        else:
+            row["Optimize Time (min)"] = None
+
+    vac_re = log_regex_pattern.get('vacuum_time_re')
+    if vac_re:
+        vac = vac_re.search(segment)
+        if vac:
+            try:
+                row["Vacuum Time (min)"] = float(vac.group(2))
+            except (ValueError, IndexError):
+                row["Vacuum Time (min)"] = None
+        else:
+            row["Vacuum Time (min)"] = None
+
+    dedup_re = log_regex_pattern.get('dedup_time_re')
+    if dedup_re:
+        dedup = dedup_re.search(segment)
+        if dedup:
+            try:
+                row["Dedup Time (min)"] = float(dedup.group(2))
+            except (ValueError, IndexError):
+                row["Dedup Time (min)"] = None
+        else:
+                row["Dedup Time (min)"] = None
+
+    post_sync_sql_re = log_regex_pattern.get('post_sync_sql_time_re')
+    if post_sync_sql_re:
+        post_sync_sql = post_sync_sql_re.search(segment)
+        if post_sync_sql:
+            try:
+                row["Post-sync SQL Time (min)"] = float(post_sync_sql.group(2))
+            except (ValueError, IndexError):
+                row["Post-sync SQL Time (min)"] = None
+        else:
+            row["Post-sync SQL Time (min)"] = None
+
+    # Deduplication Metrics
+    dedup_match = log_regex_pattern.get('dedup_metrics_re').search(segment)
+    if dedup_match:
+        try:
+            dedup = json.loads(dedup_match.group(1))
+            row["Deduplicated Rows"] = dedup.get("numDeletedRows")
+        except json.JSONDecodeError:
+            pass
+
+    # Post-sync SQL Metrics
+    post_sync_match = log_regex_pattern.get('post_sync_sql_metrics_re').search(segment)
+    if post_sync_match:
+        try:
+            post_sync = json.loads(post_sync_match.group(1))
+            row["Post-sync SQL Rows"] = post_sync.get("numDeletedRows")
+        except json.JSONDecodeError:
+            pass
+
+    return row
+
+
+def format_sync_log_metrics_df(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Formats integer and float columns in the dataframe
+    Args:
+        df (pd.Dataframe): A pandas dataframe
+    Returns:
+        df: A pandas dataframe
+    """
+    number_cols = [
+        "Records Read", "Records Inserted", "Records Updated",
+        "Records Deleted", "Deduplicated Rows", "Source Table Record Count", "Target Table Record Count"
+    ]
+    time_cols = [
+        "Sync Time (min)", "Dedup Time (min)",
+        "Optimize Time (min)", "Vacuum Time (min)"
+    ]
+
+    for col in number_cols:
+        if col in df.columns:
+            df[col] = df[col].apply(lambda x: f"{int(x):,}" if pd.notnull(x) else "")
+
+    for col in time_cols:
+        if col in df.columns:
+            df[col] = df[col].apply(lambda x: f"{x:.2f}" if pd.notnull(x) else "")
+
+    return df
+
+
+def parse_sync_log(log_path: str, format_output: bool = True) -> pd.DataFrame:
+    """
+    Primary function that reads the log file, parses it and extracts a pre-defined set of metrics into a pandas dataframe
+    Args:
+        log_path (str): Full path and name of log file
+        format_output (bool, optional): If true, formats the output
+    Returns:
+        df: A pandas dataframe
+    """
+    # logfile regex patterns
+    log_regex_pattern = {
+    "sync_start": "Sync started for table:",
+    "sync_end": "Sync completed for table:",
+    "sync_summary_re": re.compile(r"Sync Summary:\s*({.*?})", re.DOTALL),
+    "dedup_metrics_re": re.compile(r"Deduplication Metrics:\s*({.*?})", re.DOTALL),
+    "post_sync_sql_metrics_re": re.compile(r"Post-sync SQL Metrics:\s*({.*?})", re.DOTALL),
+    "dedup_time_re": re.compile(r"Deduplication for ([\w\.]+) completed: dedup_time_in_minutes (\d+\.\d+)"),
+    "optimize_time_re": re.compile(r"OPTIMIZE for ([\w\.]+) completed: optimize_time_in_minutes (\d+\.\d+)"),
+    "vacuum_time_re": re.compile(r"VACUUM for ([\w\.]+) completed: vacuum_time_in_minutes (\d+\.\d+)"),
+    "post_sync_sql_time_re": re.compile(r"Post-sync SQL for ([\w\.]+) completed: post_sync_sql_time_in_minutes (\d+\.\d+)")
+}
+    log_segments = extract_sync_log_segments(log_path, log_regex_pattern)
+    parsed_rows = [parse_sync_log_segment(log_seg, log_regex_pattern) for log_seg in log_segments]
+    df = pd.DataFrame(parsed_rows)
+    return format_sync_log_metrics_df(df) if format_output else df
+
+
+def upload_logfile_to_s3(logfilename: str, s3bucket: str, s3filepath_name: str):
+    """
+    Upload the log file to an S3 bucket.
+    Args:
+        logfilename (str): Full path and name of log file to upload
+        s3bucket (str): S3 bucket name
+        s3filepath_name (str): name of file in S3 bucket
+    """
+    try:
+        s3_client = boto3.client("s3")
+        s3_client.upload_file(logfilename, s3bucket, s3filepath_name)
+        print(f"Log file uploaded to S3: s3://{s3bucket}/{s3filepath_name}")
+    except Exception as err_text:
+        print(f"Error uploading log to S3: {err_text}")
+
+
+def download_logfile_from_s3(logfilename: str, s3bucket: str, s3filepath_name: str):
+    """
+    Download the log file from an S3 bucket.
+    Args:
+        logfilename (str): Full path and name of log file to upload
+        s3bucket (str): S3 bucket name
+        s3filepath_name (str): name of file in S3 bucket
+    """
+    try:
+        s3_client = boto3.client('s3')
+        s3_client.download_file(s3bucket, s3filepath_name, logfilename)
+        print(f"File downloaded to {logfilename}")
+    except Exception as err_text:
+        print(f"Error uploading log to S3: {err_text}")
+
+
+def sync_sap_data_to_raw(dif_spark, catalog_name, source_type, source_system, data_sync_category, data_sync_frequency):
+    """
+    Synchronizes SAP data to raw storage.
+    Args:
+        dif_spark (SparkSession): Active Spark session
+        catalog_name (str): Catalog name
+        source_type (str): Source type identifier
+        source_system (str): Source system identifier
+        data_sync_category (str): Data sync category
+        data_sync_frequency (str): Data sync frequency
+    Returns:
+        bool: True if synchronization was successful, False otherwise
+    """
+    # Prepare scope and logging
+    lg = None
+    file_handler = None  # Initialize here to handle exceptions in setup_logging
+    s3bucket_log_path = None
+    mount_point = "/tmp"
+    scope_name = f"{source_type}-{source_system}"
+    log_dir = f"/dbfs{mount_point}/{source_type}_{source_system}"
+    logfile_prefix = f"{source_system}_to_databricks_{data_sync_category}_{data_sync_frequency}"
+    file_date = datetime.now().strftime("%Y%m%d_%H%M")
+    log_filename = f"{logfile_prefix}_{file_date}.log"
+    fq_log_filename = f"{log_dir}/{log_filename}"
+    s3logfilename = f"{source_type}_{source_system}/{log_filename}"
+
+    try:
+        # Get JDBC options for the source system
+        jdbc_options = get_source_system_option(scope_name)
+
+        # Initialize sync collection
+        df_sync_collection = source_system_init(dif_spark, catalog_name, source_type,
+                                                source_system, data_sync_category,
+                                                data_sync_frequency)
+        if not df_sync_collection:
+            function_name = inspect.currentframe().f_code.co_name
+            print(f"{function_name}: No tables found for synchronization.")
+            return False
+
+        df_tbl2sync = df_sync_collection[0]
+        s3bucket_log_path = df_tbl2sync.s3bucket_log_path
+
+        # Setup logging
+        lg, file_handler = setup_logging('INFO', logfile_prefix, log_dir, fq_log_filename)
+
+        # Validate JSON fields (audit_columns, special_character_substitution)
+        for field_name in ['audit_columns', 'special_character_substitution']:
+            json_data = getattr(df_tbl2sync, field_name, None)
+            if json_data and validate_source_system_table_data(json_data, lg) != "":
+                lg.error(f"Invalid JSON in field: {field_name}")
+                return False
+
+        lg.info(f"Data sync started for SourceType: {source_type}, SourceSystem: {source_system}, Category: {data_sync_category}, Frequency: {data_sync_frequency}")
+
+        # Process each table in the sync collection
+        for df_tbl2sync in df_sync_collection:
+            table_identifier = f"{df_tbl2sync.target_catalog}.{df_tbl2sync.target_schema}.{df_tbl2sync.target_table}"
+            lg.info(f"Sync started for table: {table_identifier}")
+            print(f"Sync started for table: {table_identifier}")
+
+            sync_rec = init_sync_rec(df_tbl2sync)
+            vacuum_and_optimize(dif_spark, df_tbl2sync, lg)
+
+            # Validate computed columns JSON if available
+            if df_tbl2sync.computed_column and validate_source_system_table_data(df_tbl2sync.computed_column, lg):
+                lg.error(f"Invalid computed column JSON for table: {table_identifier}")
+                continue  # Skip this table and move to the next
+
+            # Load data from source system
+            if not load_data_from_source_system(dif_spark, jdbc_options, df_tbl2sync, sync_rec, lg):
+                lg.error(f"Sync Error: Failed to sync data to target table: {table_identifier}")
+            else:
+                lg.info(f"Sync completed for table: {table_identifier}")
+
+        lg.info(f"Data sync completed for SourceType: {source_type}, SourceSystem: {source_system}, Category: {data_sync_category}, Frequency: {data_sync_frequency}")
+        return True
+    except Exception as e:
+        function_name = inspect.currentframe().f_code.co_name
+        error_message = f"{function_name}: Error during sync process: {e}"
+        print(error_message)
+        return False
+
+    finally:
+        # Ensure log file is closed and uploaded to S3
+        if file_handler:
+            file_handler.close()
+            lg.removeHandler(file_handler)
+            if s3bucket_log_path:
+                upload_logfile_to_s3(file_handler.baseFilename, s3bucket_log_path, s3logfilename)
+        df = parse_sync_log(file_handler.baseFilename)
+        print(df.to_csv(sep=';', index=False))
+
+
+def get_src_columns_as_list(df_column_map: DataFrame, prefix: str, default_order: str = "asc", quote_char: str = '"', aliasing: str = "No")-> str:
+    """
+    Args:
+        df_column_map (DataFrame): DataFrame containing column mapping information.
+        prefix (str): column prefix, if any
+        default_order: sort order
+        quote_char: character used to quote column names
+        aliasing: alias column names (Yes/No)
+    Returns:
+        str: a comma separated list of column names
+    """
+    filter_condition = func.col("src_column_name").isNotNull() & func.col("tgt_column_name").isNotNull() & func.col("src_column_expression").isNull()
+    col_to_order = "src_column_position"
+    src_columns = build_column_clause(df_column_map, "src_column_name", None, filter_condition, col_to_order, default_order, prefix, "", quote_char, aliasing)
+    return src_columns if src_columns else ""
+
+def get_src_pkey_columns_as_list(df_column_map: DataFrame, prefix: str, default_order: str = "asc", quote_char: str = '"', aliasing: str = "No"):
+    """
+    Args:
+        df_column_map (DataFrame): DataFrame containing column mapping information.
+        prefix (str): column prefix, if any
+        default_order: sort order
+        quote_char: character used to quote column names
+        aliasing: alias column names (Yes/No)
+    Returns:
+        str: a comma separated list of column names
+    """
+    filter_condition = func.col("src_pk_column_name").isNotNull() & func.col("tgt_column_name").isNotNull()
+    col_to_order = "src_pk_column_position"
+    src_pk_columns = build_column_clause(df_column_map, "src_pk_column_name", None, filter_condition, col_to_order, default_order, prefix, "", quote_char, aliasing)
+    return src_pk_columns if src_pk_columns else ""
+
+def get_src_nonkey_columns_as_list(df_column_map: DataFrame, prefix: str, default_order: str = "asc", quote_char: str = '"', aliasing: str = "No"):
+    """
+    Args:
+        df_column_map (DataFrame): DataFrame containing column mapping information.
+        prefix (str): column prefix, if any
+        default_order: sort order
+        quote_char: character used to quote column names
+        aliasing: alias column names (Yes/No)
+    Returns:
+        str: a comma separated list of column names
+    """
+    filter_condition = func.col("src_column_name").isNotNull() & func.col("tgt_column_name").isNotNull() & func.col("src_pk_column_name").isNull() & func.col("src_column_expression").isNull()
+    col_to_order = "src_column_position"
+    src_nonkey_columns = build_column_clause(df_column_map, "src_column_name", None, filter_condition, col_to_order, default_order, prefix, "", quote_char, aliasing)
+    return src_nonkey_columns if src_nonkey_columns else ""
+
+def get_src_additional_columns_as_list(df_column_map: DataFrame, prefix: str = "", default_order: str = "asc", quote_char: str = '"', aliasing: str = "No"):
+    """
+    Args:
+        df_column_map (DataFrame): DataFrame containing column mapping information.
+        prefix (str): column prefix, if any
+        default_order: sort order
+        quote_char: character used to quote column names
+        aliasing: alias column names (Yes/No)
+    Returns:
+        str: a comma separated list of column names
+    """
+    filter_condition = func.col("src_column_name").isNotNull() & func.col("tgt_column_name").isNotNull() & func.col("src_column_expression").isNotNull()
+    col_to_order = "src_column_position"
+    computed_columns = build_column_clause(df_column_map, "src_column_expression", None, filter_condition, col_to_order, default_order, prefix, "", quote_char, aliasing)
+    return computed_columns if computed_columns else ""
+
+def get_tgt_columns_as_list(df_column_map: DataFrame, prefix: str, default_order: str = "asc", quote_char: str = "`", aliasing: str = "No"):
+    """
+    Args:
+        df_column_map (DataFrame): DataFrame containing column mapping information.
+        prefix (str): column prefix, if any
+        default_order: sort order
+        quote_char: character used to quote column names
+        aliasing: alias column names (Yes/No)
+    Returns:
+        str: a comma separated list of column names
+    """
+    filter_condition = func.col("src_column_name").isNotNull() & func.col("tgt_column_name").isNotNull() & func.col("src_column_expression").isNull() & func.col("dml_action").isNull()
+    col_to_order = "tgt_column_position"
+    tgt_columns = build_column_clause(df_column_map, None, "tgt_column_name", filter_condition, col_to_order, default_order, "", prefix, quote_char, aliasing)
+    return tgt_columns if tgt_columns else ""
+
+def get_tgt_pkey_columns_as_list(df_column_map: DataFrame, prefix: str, default_order: str = "asc", quote_char: str = '`', aliasing: str = "No"):
+    """
+    Args:
+        df_column_map (DataFrame): DataFrame containing column mapping information.
+        prefix (str): column prefix, if any
+        default_order: sort order
+        quote_char: character used to quote column names
+        aliasing: alias column names (Yes/No)
+    Returns:
+        str: a comma separated list of column names
+    """
+    filter_condition = func.col("src_column_name").isNotNull() & func.col("tgt_pk_column_name").isNotNull()
+    col_to_order = "tgt_pk_column_position"
+    tgt_pk_columns = build_column_clause(df_column_map, None, "tgt_pk_column_name", filter_condition, col_to_order, default_order, "", prefix, quote_char, aliasing)
+    return tgt_pk_columns if tgt_pk_columns else ""
+
+def get_tgt_nonkey_columns_as_list(df_column_map: DataFrame, prefix: str, default_order: str = "asc", quote_char: str = '`', aliasing: str = "No"):
+    """
+    Args:
+        df_column_map (DataFrame): DataFrame containing column mapping information.
+        prefix (str): column prefix, if any
+        default_order: sort order
+        quote_char: character used to quote column names
+        aliasing: alias column names (Yes/No)
+    Returns:
+        str: a comma separated list of column names
+    """
+    filter_condition = func.col("src_column_name").isNotNull() & func.col("tgt_column_name").isNotNull() & func.col("tgt_pk_column_name").isNull() & func.col("src_column_expression").isNull() & func.col("dml_action").isNull()
+    order_by = "tgt_column_position"
+    src_nonkey_columns = build_column_clause(df_column_map, None, "tgt_column_name", filter_condition, order_by, default_order, prefix, "", quote_char, aliasing)
+    return src_nonkey_columns if src_nonkey_columns else ""
+
+def get_tgt_additional_columns_as_list(df_column_map: DataFrame, default_order: str = "asc", prefix: str = "", quote_char: str = '`', aliasing: str = "No"):
+    """
+    Args:
+        df_column_map (DataFrame): DataFrame containing column mapping information.
+        prefix (str): column prefix, if any
+        default_order: sort order
+        quote_char: character used to quote column names
+        aliasing: alias column names (Yes/No)
+    Returns:
+        str: a comma separated list of column names
+    """
+    filter_condition = func.col("src_column_name").isNotNull() & func.col("tgt_column_name").isNotNull() & func.col("src_column_expression").isNotNull()
+    col_to_order = "tgt_column_position"
+    computed_columns = build_column_clause(df_column_map, None, "tgt_column_name", filter_condition, col_to_order, default_order, "", prefix, quote_char, aliasing)
+    return computed_columns if computed_columns else ""
+
+def get_audit_columns_as_list(df_column_map: DataFrame, prefix: str, default_order: str = "asc", dml_op: str = "insert,update", quote_char: str = '`', aliasing: str = "No"):
+    """
+    Args:
+        df_column_map (DataFrame): DataFrame containing column mapping information.
+        prefix (str): column prefix, if any
+        default_order: sort order
+        dml_op (str): dml operator
+        quote_char (str): character used to quote column names
+        aliasing (str): alias column names (Yes/No)
+    Returns:
+        str: a comma separated list of column names
+    """
+    dml_op = dml_op.lower()
+    if not any(op in dml_op for op in ["insert", "update"]):
+       return ""
+    dml_ops = [op.strip() for op in dml_op.split(",") if op.strip()]
+    dml_op = "|".join([fr"\b{op}\b" for op in dml_ops])
+    filter_by = func.col("src_column_name").isNull() & func.col("tgt_column_name").isNotNull() & (func.col("dml_action").rlike(rf"\b{dml_op}\b")) # audit columns
+    col_to_order = "tgt_column_position"
+    audit_cols = build_column_clause(df_column_map, None, "tgt_column_name", filter_by, col_to_order, default_order, quote_char, prefix, quote_char, aliasing)
+    return audit_cols if audit_cols else ""
+
+def get_cluster_columns_as_list(df_column_map: DataFrame, prefix: str, default_order: str = "asc", quote_char: str = '`', aliasing: str = "No"):
+    """
+    Args:
+        df_column_map (DataFrame): DataFrame containing column mapping information.
+        prefix (str): column prefix, if any
+        default_order: sort order
+        quote_char: character used to quote column names
+        aliasing: alias column names (Yes/No)
+    Returns:
+        str: a comma separated list of column names
+    """
+    filter_by = func.col("tgt_cluster_column_name").isNotNull()
+    col_to_order = "tgt_cluster_column_position"
+    cluster_cols = build_column_clause(df_column_map, "", "tgt_cluster_column_name", filter_by, col_to_order, default_order, "", prefix, quote_char, aliasing)
+    return cluster_cols if cluster_cols else ""
+
+def get_all_columns_as_join(df_column_map: DataFrame, tgt_prefix: str, src_prefix: str, default_order: str = "asc", quote_char: str = '`', aliasing: str = "No"):
+    """
+    Args:
+        df_column_map (DataFrame): DataFrame containing column mapping information.
+        tgt_prefix (str): column prefix for target columns
+        src_prefix (str): column prefix for source columns
+        default_order: sort order
+        quote_char: character used to quote column names
+        aliasing: alias column names (Yes/No)
+    Returns:
+        str: a sql join style string
+    """
+    filter_by = func.col("src_column_name").isNotNull() & func.col("tgt_column_name").isNotNull() & func.col("dml_action").isNull() & func.col("src_column_expression").isNull()
+    col_to_order = "tgt_column_position"
+    all_cols = build_column_clause(df_column_map, "tgt_column_name", "src_column_name", filter_by, col_to_order, default_order, tgt_prefix, src_prefix, quote_char, aliasing)
+    return all_cols if all_cols else ""
+
+def get_pkey_columns_as_join(df_column_map: DataFrame, tgt_prefix: str, src_prefix: str, default_order: str = "asc", quote_char: str = '`', aliasing: str = "No"):
+    """
+    Args:
+        df_column_map (DataFrame): DataFrame containing column mapping information.
+        tgt_prefix (str): column prefix for target columns
+        src_prefix (str): column prefix for source columns
+        default_order: sort order
+        quote_char: character used to quote column names
+        aliasing: alias column names (Yes/No)
+    Returns:
+        str: a sql join style string
+    """
+    filter_by = func.col("src_column_name").isNotNull() & func.col("tgt_pk_column_name").isNotNull()            # join pkey columns
+    col_to_order = "tgt_pk_column_position"
+    pkey_cols = build_column_clause(df_column_map, "tgt_column_name", "src_column_name", filter_by, col_to_order, default_order, tgt_prefix, src_prefix, quote_char, aliasing)
+    return pkey_cols if pkey_cols else ""
+
+def get_nonkey_columns_as_join(df_column_map: DataFrame, tgt_prefix: str, src_prefix: str, default_order: str = "asc", quote_char: str = '`', aliasing: str = "No"):
+    """
+    Args:
+        df_column_map (DataFrame): DataFrame containing column mapping information.
+        tgt_prefix (str): column prefix for target columns
+        src_prefix (str): column prefix for source columns
+        default_order: sort order
+        quote_char: character used to quote column names
+        aliasing: alias column names (Yes/No)
+    Returns:
+        str: a sql join style string
+    """
+    filter_by = func.col("src_column_name").isNotNull() & func.col("tgt_pk_column_name").isNull() & func.col("src_column_expression").isNull() & func.col("dml_action").isNull()         # join nonkey columns
+    col_to_order = "tgt_column_position"
+    nonkey_cols = build_column_clause(df_column_map, "tgt_column_name", "src_column_name", filter_by, col_to_order, default_order, tgt_prefix, src_prefix, quote_char, aliasing)
+    return nonkey_cols if nonkey_cols else ""
+
+def get_additional_columns_as_join(df_column_map: DataFrame, tgt_prefix: str, src_prefix: str, default_order: str = "asc", quote_char: str = '`', aliasing: str = "No"):
+    """
+    Args:
+        df_column_map (DataFrame): DataFrame containing column mapping information.
+        tgt_prefix (str): column prefix for target columns
+        src_prefix (str): column prefix for source columns
+        default_order: sort order
+        quote_char: character used to quote column names
+        aliasing: alias column names (Yes/No)
+    Returns:
+        str: a sql join style string
+    """
+    filter_by = func.col("src_column_name").isNotNull() & func.col("tgt_column_name").isNotNull() & func.col("src_column_expression").isNotNull()
+    col_to_order = "tgt_column_position"
+    additional_cols = build_column_clause(df_column_map, "tgt_column_name", "src_column_name", filter_by, col_to_order, default_order, tgt_prefix, src_prefix, quote_char, aliasing)
+    return additional_cols if additional_cols else ""
+
+def get_audit_columns_as_join(df_column_map: DataFrame, tgt_prefix: str, src_prefix: str, default_order: str = "asc", dml_op: str = "insert,update", quote_char: str = '`', aliasing: str = "No"):
+    """
+    Args:
+        df_column_map (DataFrame): DataFrame containing column mapping information.
+        tgt_prefix (str): column prefix for target columns
+        src_prefix (str): column prefix for source columns
+        default_order (str): sort order
+        dml_op (str): dml operation
+        quote_char (str): character used to quote column names
+        aliasing (str): alias column names (Yes/No)
+    Returns:
+        str: a sql join style string
+    """
+    if not any(op in dml_op.lower() for op in ["insert", "update"]):
+       return ""
+    dml_ops = [op.strip() for op in dml_op.split(",") if op.strip()]
+    dml_op = "|".join([fr"\b{op}\b" for op in dml_ops])
+    filter_by = func.col("src_column_name").isNull() & func.col("tgt_column_name").isNotNull() & (func.col("dml_action").rlike(rf"\b{dml_op}\b")) # audit columns
+    col_to_order = "tgt_column_position"
+    additional_cols = build_column_clause(df_column_map, "tgt_column_name", "tgt_column_name", filter_by, col_to_order, default_order, tgt_prefix, src_prefix, quote_char, aliasing)
+    return additional_cols if additional_cols else ""
+
+def bld_upd_expr_for_audit_columns(df_column_map: DataFrame) -> str:
+    """
+    Args:
+        df_column_map (DataFrame): DataFrame containing column mapping information.
+    Returns:
+        str: an update style expression
+    """
+    df_filtered = df_column_map.filter( (func.col("dml_action").isNotNull()) & (func.lower(func.col("dml_action")).contains("update")) )
+    return ", ".join([f"{row['tgt_column_name']} = current_timestamp()" for row in df_filtered.select('tgt_column_name').collect() if row['tgt_column_name']])
