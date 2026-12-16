@@ -83,7 +83,7 @@ Separately, a table with no `liquid_cluster_expression` now gets `CLUSTER BY NON
 
 Syntax: the owner noted that `CLUSTER BY (AUTO)` is the correct syntax. The Databricks documentation gives `CLUSTER BY AUTO` without parentheses ([Use automatic liquid clustering](https://docs.databricks.com/aws/en/tables/automatic-liquid-clustering)). In the grammar `CLUSTER BY { ( column_name [, ...] ) | AUTO | NONE }`, a value in parentheses is a column list, so `CLUSTER BY (AUTO)` would most likely be read as clustering on a column named `AUTO`. Version 2 and the first branch of `sync_liquid_cluster` already generate `CLUSTER BY AUTO`. The defect is only that `_AUTO_` never reaches that branch. **[TBD: confirm the syntax, for example on a scratch table]**
 
-Config: in Dev, `bkpf` has `liquid_cluster_expression = '_ATUO_'`, a typo for `_AUTO_` (read 2026-12-16). Version 3 treats it as a column name, so `CLUSTER BY` fails, and `vacuum_and_optimize` runs `OPTIMIZE FULL` on every sync. The code does not validate the value.
+Config: in Dev, `bkpf` had `liquid_cluster_expression = '_ATUO_'`, a typo for `_AUTO_`. Version 3 treated it as a column name, so `CLUSTER BY` failed, and `vacuum_and_optimize` ran `OPTIMIZE FULL` on every sync. The owner corrected the Dev row on 2026-12-16. The code still does not validate the value, so a similar typo would fail the same way. **[TBD: check production rows for similar typos]**
 
 **Status: code correction.**
 
