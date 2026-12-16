@@ -39,7 +39,10 @@ def init_sync_rec(df_tbl2sync: Row) -> dict:
             "tgt_table_record_count": 0,
             "sync_start_time": None,
             "sync_end_time": None,
-            "sync_time_in_minutes": None
+            "sync_time_in_minutes": None,
+            "load_start_utc_micros": None,  # Spark current_timestamp() before the first write; de-dup checks keys loaded after it
+            "dedup_rows_deleted": 0,
+            "dedup_tied_keys": 0            # keys whose newest copies share the same timestamp; kept, not deleted
         }
         return sync_rec
     except AttributeError as err_text:
@@ -997,52 +1000,98 @@ def get_target_table_timestamp(dif_spark: SparkSession, df_tbl2sync: Row, sync_r
         return False
 
 
-def sync_liquid_cluster(dif_spark: SparkSession, df_tbl2sync: Row, df_column_map: Optional[DataFrame], lg: Optional[logging.Logger] = None,) -> bool:
+def get_table_clustering(dif_spark: SparkSession, table_name: str, lg: Optional[logging.Logger] = None) -> Optional[Tuple[bool, List[str]]]:
     """
-    Synchronize the table's liquid cluster definition with metadata rules.
+    Read the current liquid clustering of a Delta table from DESCRIBE DETAIL.
+    Args:
+        dif_spark (SparkSession): Active Spark session
+        table_name (str): fully qualified table name
+        lg (logging.Logger): logging handle
+    Returns:
+        Optional[Tuple[bool, List[str]]]: (cluster_by_auto, clustering_columns), or None if it could not be read
+    """
+    df = exec_query(dif_spark, {}, f"DESCRIBE DETAIL {table_name}", lg)
+    if df is None:
+        return None
+    row = df.first()
+    if row is None:
+        return None
+    detail = row.asDict()
+    cluster_by_auto = str(detail.get("clusterByAuto")).strip().lower() == "true"
+    columns = detail.get("clusteringColumns") or []
+    if isinstance(columns, str):            # some clients return the array as a JSON string
+        try:
+            columns = json.loads(columns)
+        except json.JSONDecodeError:
+            columns = [c.strip() for c in columns.strip("[]").replace('"', "").split(",") if c.strip()]
+    return cluster_by_auto, [str(c) for c in columns]
+
+
+def parse_liquid_cluster_expression(liquid_cluster_expression: Optional[str]) -> Tuple[str, List[str]]:
+    """
+    Classify a liquid_cluster_expression config value.
+    Args:
+        liquid_cluster_expression (str): config value, e.g. None, "_AUTO_", "MANDT, `/PRA/DOC_NO`"
+    Returns:
+        Tuple[str, List[str]]: ("none", []) for NULL or empty, ("auto", []) for _AUTO_ (any case),
+                               ("columns", [column names without backticks]) otherwise
+    """
+    value = (liquid_cluster_expression or "").strip()
+    if not value:
+        return "none", []
+    if value.upper() == "_AUTO_":
+        return "auto", []
+    return "columns", [c.strip().strip("`").strip() for c in value.split(",") if c.strip().strip("`").strip()]
+
+
+def sync_liquid_cluster(dif_spark: SparkSession, df_tbl2sync: Row, df_column_map: Optional[DataFrame] = None, lg: Optional[logging.Logger] = None,) -> bool:
+    """
+    Make the table's liquid clustering match liquid_cluster_expression. Changes the table only when
+    the current clustering differs from the config.
 
     Rules:
-      1. If df_tbl2sync.liquid_cluster_expression == '_AUTO_' or empty/null:
-            -> ALTER TABLE ... CLUSTER BY AUTO
-      2. If df_tbl2sync.liquid_cluster_expression != "_AUTO_" and non-empty/non-null:
-            - Extract ordered column list from liquid_cluster_expression
-            - Extract ordered tgt_cluster_column_name list from df_column_map
-            - If names & order do match (after normalization):
-                  -> ALTER TABLE ... CLUSTER BY (<expression>)
+      1. NULL or empty: the table's clustering is left unchanged.
+      2. '_AUTO_' (any case): ALTER TABLE ... CLUSTER BY AUTO, unless automatic clustering is already on.
+      3. A column list: ALTER TABLE ... CLUSTER BY (`col1`, `col2`, ...), unless the table is already
+         clustered by those columns in that order (names compared case-insensitively).
+    Args:
+        dif_spark (SparkSession): Active Spark session
+        df_tbl2sync (Row): Row containing table synchronization metadata
+        df_column_map (DataFrame): not used; kept for call compatibility
+        lg (logging.Logger): logging handle
     Returns:
-        bool: True if successful, False otherwise.
+        bool: True if the clustering matches the config (changed or not), False on error.
     """
     table_name = f"{df_tbl2sync.target_catalog}.{df_tbl2sync.target_schema}.{df_tbl2sync.target_table}"
     function_name = inspect.currentframe().f_code.co_name
     query_str = ""
-
-    # normalize lc_expr for comparison
-    lc_expr = (df_tbl2sync.liquid_cluster_expression or "").strip().replace("`", "")
-    lc_expr = ", ".join(["`"+c.strip()+"`" for c in lc_expr.split(",") if c.strip()])
-
     try:
-        if not lc_expr or lc_expr == "_AUTO_":
-            query_str = f"ALTER TABLE {table_name} CLUSTER BY NONE;"
-            exec_query(dif_spark, {}, query_str, lg)
-            query_str = f"ALTER TABLE {table_name} CLUSTER BY AUTO;"
-            exec_query(dif_spark, {}, query_str, lg)
+        mode, columns = parse_liquid_cluster_expression(df_tbl2sync.liquid_cluster_expression)
+        if mode == "none":
+            return True
 
-        if lc_expr:
-            # Get cluster columns from df_column_map (defined currently on the table)
-            lc_cols = get_cluster_columns_as_list(df_column_map, "", "asc", '`', "No").strip()
-            if not lc_cols or lc_expr != lc_cols:
-                # Mismatch
-                query_str = f"ALTER TABLE {table_name} CLUSTER BY ( {lc_expr} );"
-                exec_query(dif_spark, {}, query_str, lg)
+        current = get_table_clustering(dif_spark, table_name, lg)
+        if current is None:
+            log_message(lg, "error", f"Function: {function_name} Could not read the clustering of {table_name}")
+            return False
+        current_auto, current_columns = current
 
+        if mode == "auto":
+            if current_auto:
+                return True
+            query_str = f"ALTER TABLE {table_name} CLUSTER BY AUTO"
+        else:
+            if not current_auto and [c.lower() for c in current_columns] == [c.lower() for c in columns]:
+                return True
+            query_str = f"ALTER TABLE {table_name} CLUSTER BY (" + ", ".join(f"`{c}`" for c in columns) + ")"
+
+        if exec_query(dif_spark, {}, query_str, lg) is None:
+            return False
+        log_message(lg, "info", f"Liquid clustering for {table_name} changed: {query_str}")
         return True
 
     except Exception as err_text:
-        if lg:
-            lg.error(f"Function: {function_name} Query: {query_str} Error: {err_text}")
-        else:
-            print(f"Function: {function_name} Query: {query_str} Error: {err_text}")
-
+        log_message(lg, "error", f"Function: {function_name} Query: {query_str} Error: {err_text}")
         return False
 
 
@@ -1282,6 +1331,15 @@ def sync_table_data(dif_spark: SparkSession, jdbc_options: dict, df_tbl2sync: Ro
         if row_data:
             sync_rec['src_table_record_count'] = row_data[0][0]
 
+        ## partition_expression is not supported (fix plan D4): tables are written unpartitioned; use liquid clustering
+        if (df_tbl2sync.partition_expression or "").strip():
+            log_message(lg, "warning", f"partition_expression '{df_tbl2sync.partition_expression}' for {target_table_name} "
+                                       f"is not supported and is ignored; use liquid_cluster_expression instead.")
+
+        ## time before the first write, from Spark, so de-dup can find the keys loaded in this run
+        df_now = exec_query(dif_spark, {}, "select unix_micros(current_timestamp()) as now_micros", lg, raise_on_error=True)
+        sync_rec['load_start_utc_micros'] = int(df_now.collect()[0][0])
+
         ## truncate target table to wipe and load data; a failed truncate stops the table before any rows are written
         if sync_rec['load_type'] == 'wipeNload':
             trunc_query = f"truncate table {target_table_name}"
@@ -1305,11 +1363,7 @@ def sync_table_data(dif_spark: SparkSession, jdbc_options: dict, df_tbl2sync: Ro
             df_source = exec_query(dif_spark, jdbc_options, read_query, lg, raise_on_error=True)
 
             if read_count > 0:
-                if df_tbl2sync.partition_expression:        ## when delta table is paritioned
-                    df_source.write.format("delta").mode("append").partitionBy(
-                        f"{df_tbl2sync.partition_expression}").option("mergeSchema", "true").saveAsTable(target_table_name)
-                else:                                       ## when delta table is not paritioned
-                    df_source.write.format("delta").mode("append").option("mergeSchema", "true").saveAsTable(target_table_name)
+                df_source.write.format("delta").mode("append").option("mergeSchema", "true").saveAsTable(target_table_name)
 
                 write_end_time = datetime.now().isoformat()
                 operation_metrics = get_operation_metrics_on_target_table(dif_spark, target_table_name, None, lg)
@@ -1416,7 +1470,7 @@ def load_data_from_source_system(dif_spark: SparkSession, jdbc_options: dict, df
         sync_liquid_cluster(dif_spark, df_tbl2sync, df_column_map, lg)
 
         step = "dedup target table"
-        if not dedup_target_table(dif_spark, df_tbl2sync, df_column_map, lg):
+        if not dedup_target_table(dif_spark, df_tbl2sync, df_column_map, lg, sync_rec):
             return False
 
         step = "post-sync sql"
@@ -1542,128 +1596,202 @@ def vacuum_and_optimize(dif_spark, df_tbl2sync: Row, lg: logging.Logger = None) 
         bool: True if tasks completed successfully, False otherwise
     """
     target_table_name = f"{df_tbl2sync.target_catalog}.{df_tbl2sync.target_schema}.{df_tbl2sync.target_table}"
-    liquid_cluster_expression = (df_tbl2sync.liquid_cluster_expression or "").strip()
-    query_str = ""
-    try:
-        query_str = df_tbl2sync.target_table_exists_query.format(target_catalog=df_tbl2sync.target_catalog,
-                                                                       target_schema=df_tbl2sync.target_schema,
-                                                                       target_table=df_tbl2sync.target_table)
-        table_exists = target_object_exists(dif_spark, query_str, lg)
-        if table_exists == 1:
-            query_str = f"""OPTIMIZE {target_table_name} {'FULL' if (liquid_cluster_expression and liquid_cluster_expression.upper() != '_AUTO_') else ''}
-"""
-            # Run OPTIMIZE
-            start_datetime = datetime.now().isoformat()
-            exec_query(dif_spark, {}, query_str, lg)
-            if lg:
-                lg.info(f"OPTIMIZE for {target_table_name} completed: optimize_time_in_minutes {round((datetime.now() - datetime.fromisoformat(start_datetime)).total_seconds() / 60, 2)}")
+    function_name = inspect.currentframe().f_code.co_name
+    cluster_mode, _ = parse_liquid_cluster_expression(df_tbl2sync.liquid_cluster_expression)
+    all_ok = True
 
-            # Prepare and run VACUUM
-            query_str = f"VACUUM {target_table_name} RETAIN 24 HOURS"
-            start_datetime = datetime.now().isoformat()
-            exec_query(dif_spark, {}, query_str, lg)
-            if lg:
-                lg.info(f"VACUUM for {target_table_name} completed: vacuum_time_in_minutes {round((datetime.now() - datetime.fromisoformat(start_datetime)).total_seconds() / 60, 2)}")
+    def run_step(label: str, query: str, metric: str) -> bool:
+        # A housekeeping failure is logged as a warning and does not fail the table (fix plan D7)
+        start = datetime.now()
+        try:
+            dif_spark.sql(query)
+        except Exception as err_text:
+            log_message(lg, "warning", f"Function: {function_name} Query: {query} Warning: {label} failed: {err_text}")
+            return False
+        log_message(lg, "info", f"{label} for {target_table_name} completed: {metric} "
+                                f"{round((datetime.now() - start).total_seconds() / 60, 2)}")
         return True
-    except Exception as err_text:
-        function_name = inspect.currentframe().f_code.co_name
-        if lg:
-            lg.error(f"Function: {function_name} Query: {query_str} Error: {err_text}")
-        else:
-            print(f"Function: {function_name} Query: {query_str} Error: {err_text}")
-        return False
+
+    query_str = df_tbl2sync.target_table_exists_query.format(target_catalog=df_tbl2sync.target_catalog,
+                                                             target_schema=df_tbl2sync.target_schema,
+                                                             target_table=df_tbl2sync.target_table)
+    if target_object_exists(dif_spark, query_str, lg) != 1:
+        return True
+
+    full = " FULL" if cluster_mode == "columns" else ""
+    all_ok &= run_step("OPTIMIZE", f"OPTIMIZE {target_table_name}{full}", "optimize_time_in_minutes")
+    all_ok &= run_step("VACUUM", f"VACUUM {target_table_name} RETAIN 24 HOURS", "vacuum_time_in_minutes")
+    return all_ok
 
 
-def dedup_target_table(dif_spark: SparkSession, df_tbl2sync: Row, df_column_map, lg: logging.Logger = None) -> bool:
+def get_insert_timestamp_column(df_column_map: DataFrame, quote_char: str = '`') -> str:
     """
-    Remediates duplicate records in a Delta table based on primary key columns and timestamps.
+    Name of the audit column set when a row is inserted (first audit column whose dml_action includes "insert",
+    by target column position), e.g. `zdtim_created_utc`.
+    Args:
+        df_column_map (DataFrame): DataFrame containing column mapping information.
+        quote_char (str): character used to quote the column name
+    Returns:
+        str: quoted column name, or "" if there is no such audit column
+    """
+    filter_by = func.col("src_column_name").isNull() & func.col("tgt_column_name").isNotNull() & \
+        func.col("dml_action").rlike(r"\binsert\b")
+    rows = df_column_map.filter(filter_by).orderBy(func.col("tgt_column_position")).select("tgt_column_name").collect()
+    return f"{quote_char}{rows[0]['tgt_column_name']}{quote_char}" if rows else ""
+
+
+def get_tgt_pkey_column_names(df_column_map: DataFrame) -> List[str]:
+    """
+    Target primary key column names in key order (same filter as get_tgt_pkey_columns_as_list).
+    Args:
+        df_column_map (DataFrame): DataFrame containing column mapping information.
+    Returns:
+        List[str]: column names without quotes; empty if the table has no primary key
+    """
+    filter_by = func.col("src_column_name").isNotNull() & func.col("tgt_pk_column_name").isNotNull()
+    rows = df_column_map.filter(filter_by).orderBy(func.col("tgt_pk_column_position")).select("tgt_pk_column_name").collect()
+    return [row["tgt_pk_column_name"] for row in rows]
+
+
+def build_dedup_queries(target_table_name: str, dup_view_name: str, pk_column_names: List[str], ts_column: str,
+                        load_start_utc_micros: Optional[int]) -> dict:
+    """
+    Build the SQL statements used by dedup_target_table.
+
+    A key is a duplicate when it has more than one row. For each duplicate key the copies older than the newest
+    copy (by ts_column) are deleted. Copies that share the newest timestamp are kept and counted as ties, so a
+    key never loses all its rows. When load_start_utc_micros is set, only keys with a row inserted at or after it
+    (keys loaded in this run) are checked.
+    Args:
+        target_table_name (str): fully qualified target table name
+        dup_view_name (str): name of the temporary view
+        pk_column_names (List[str]): primary key column names without quotes, in key order
+        ts_column (str): quoted insert timestamp column, e.g. "`zdtim_created_utc`"
+        load_start_utc_micros (int): Spark current_timestamp() in microseconds before the first write, or None
+    Returns:
+        dict: "view", "stats" and "delete" SQL statements
+    """
+    quoted = [f"`{c}`" for c in pk_column_names]
+    pk_list = ", ".join(quoted)
+    tgt_pk_list = ", ".join(f"tgt.{c}" for c in quoted)
+
+    def join(left: str, right: str) -> str:
+        return " AND ".join(f"{left}.{c} = {right}.{c}" for c in quoted)
+
+    loaded_keys_filter = ""
+    if load_start_utc_micros is not None:
+        loaded_keys_filter = f"""
+        WHERE EXISTS (
+            SELECT 1 FROM {target_table_name} AS new
+            WHERE unix_micros(new.{ts_column}) >= {int(load_start_utc_micros)}
+              AND {join("tgt", "new")}
+        )"""
+    view = f"""
+        CREATE OR REPLACE TEMPORARY VIEW {dup_view_name} AS
+        SELECT {tgt_pk_list}, tgt.{ts_column} AS dif_row_ts,
+               max(tgt.{ts_column}) OVER (PARTITION BY {tgt_pk_list}) AS dif_max_ts,
+               count(*) OVER (PARTITION BY {tgt_pk_list}) AS dif_copies
+        FROM {target_table_name} AS tgt{loaded_keys_filter}
+    """
+    stats = f"""
+        SELECT
+            count_if(dif_copies > 1 AND dif_row_ts < dif_max_ts) AS rows_to_delete,
+            (SELECT count(*) FROM (
+                SELECT {pk_list} FROM {dup_view_name}
+                WHERE dif_copies > 1 AND dif_row_ts = dif_max_ts
+                GROUP BY {pk_list} HAVING count(*) > 1)) AS tied_keys
+        FROM {dup_view_name}
+    """
+    delete = f"""
+        DELETE FROM {target_table_name} AS tgt
+        WHERE EXISTS (
+            SELECT 1 FROM {dup_view_name} AS dup
+            WHERE {join("tgt", "dup")}
+              AND dup.dif_copies > 1
+              AND tgt.{ts_column} < dup.dif_max_ts
+        )
+    """
+    return {"view": view, "stats": stats, "delete": delete}
+
+
+def dedup_target_table(dif_spark: SparkSession, df_tbl2sync: Row, df_column_map, lg: logging.Logger = None,
+                       sync_rec: Optional[dict] = None) -> bool:
+    """
+    Remove duplicate rows by primary key from the target table, keeping the newest copy of each key.
+    Only keys loaded in this run are checked when sync_rec["load_start_utc_micros"] is set. Copies that share the
+    newest timestamp are kept and logged as ties (see build_dedup_queries).
     Args:
         dif_spark (SparkSession): Active Spark session
         df_tbl2sync (Row): Row containing table synchronization metadata
         df_column_map (DataFrame): DataFrame containing column mapping information.
         lg (logging.Logger): Logger for logging task status and errors
+        sync_rec (dict): sync record; read: records_inserted, load_start_utc_micros; written: dedup_rows_deleted, dedup_tied_keys
     Returns:
-        bool: True if deduplication was successful, False otherwise
+        bool: True if deduplication was successful or not needed, False otherwise
     """
     query_str = ""
     target_table_name = f"{df_tbl2sync.target_catalog}.{df_tbl2sync.target_schema}.{df_tbl2sync.target_table}"
-    dup_view_name = f"{df_tbl2sync.target_table}_dupkeys"
+    dup_view_name = f"dif_dupkeys_{re.sub(r'[^0-9A-Za-z_]', '_', df_tbl2sync.target_table)}"
+    sync_rec = sync_rec if sync_rec is not None else {}
     try:
-        # comma-separated list of primary key columns with a "tgt" prefix
-        pk_key_columns = get_tgt_pkey_columns_as_list(df_column_map, "tgt", "asc", '`', "No")
-
-        # build a join clause on primary key columns to dedup data.
-        # "dup" prefix represents table with duplicate rows and "tgt" prefix represents table to be deduped.
-        pkey_join_clause = get_pkey_columns_as_join(df_column_map, "tgt", "dup", "asc", '`', "No")
-
-        # since audit columns are created on the target table, dml_action will be non-empty (NOT NULL)
-        audit_columns = get_audit_columns_as_list(df_column_map, "tgt", "asc", "insert", '`', "No")
-
-        # build a join clause on audit columns. filter_by and order_by are set above
-        audit_column_join = get_audit_columns_as_join(df_column_map, "tgt", "dup", "asc", "insert", '`', "No")
-
-        if not pk_key_columns:
+        pk_column_names = get_tgt_pkey_column_names(df_column_map)
+        if not pk_column_names:
             log_message(lg, "info", f"No primary key columns exist for table {target_table_name} for deduplication.")
             return True  # No keys to deduplicate on
 
-        # Step 1: Create temporary view with duplicate rows
-        query_str = f"""
-            CREATE OR REPLACE TEMPORARY VIEW {dup_view_name} AS
-            SELECT dups.*
-            FROM (
-                SELECT {pk_key_columns}, {audit_columns}, ROW_NUMBER() OVER (PARTITION BY {pk_key_columns} ORDER BY {audit_columns} DESC) AS rn
-                FROM {target_table_name} AS tgt
-            ) AS dups
-            WHERE dups.rn > 1
-        """
-        start_datetime = datetime.now().isoformat()
-##        print(f"Query: {query_str}")
+        ts_column = get_insert_timestamp_column(df_column_map)
+        if not ts_column:
+            log_message(lg, "warning", f"No insert audit column for table {target_table_name}; deduplication skipped.")
+            return True
+
+        if sync_rec.get("load_start_utc_micros") is not None and not sync_rec.get("records_inserted"):
+            log_message(lg, "info", f"No rows loaded into {target_table_name} in this run; deduplication skipped.")
+            return True
+
+        # "tgt" is the table being deduped, "dup" is the view of rows for the checked keys
+        queries = build_dedup_queries(target_table_name, dup_view_name, pk_column_names, ts_column,
+                                      sync_rec.get("load_start_utc_micros"))
+
+        start_datetime = datetime.now()
         log_message(lg, "info", f"Deduplication for {target_table_name} started.")
-        exec_query(dif_spark, {}, query_str, lg)
 
-        # Step 2: Count duplicates
-        query_str = f"SELECT COUNT(*) FROM {dup_view_name}"
-        df = exec_query(dif_spark, {}, query_str, lg)
-        row = df.first() if df else None
-        dup_count = row[0] if row is not None else 0
+        # Step 1: view of the rows for the keys to check
+        query_str = queries["view"]
+        exec_query(dif_spark, {}, query_str, lg, raise_on_error=True)
 
-        # Step 3: Delete duplicate records
-        if dup_count > 0:
-            query_str = f"""DELETE FROM {target_table_name} AS tgt
-                WHERE EXISTS (
-                    SELECT 1 FROM {dup_view_name} AS dup
-                    WHERE {pkey_join_clause}""" + (f""" AND {audit_column_join}""" if len(audit_column_join) > 0 else "") + ")"
-##            print(f"Query: {query_str}")
-            exec_query(dif_spark, {}, query_str, lg)
+        # Step 2: count rows to delete and tied keys
+        query_str = queries["stats"]
+        row = exec_query(dif_spark, {}, query_str, lg, raise_on_error=True).first()
+        rows_to_delete = int(row["rows_to_delete"] or 0) if row is not None else 0
+        tied_keys = int(row["tied_keys"] or 0) if row is not None else 0
+        sync_rec["dedup_tied_keys"] = tied_keys
+        if tied_keys:
+            log_message(lg, "warning", f"Deduplication for {target_table_name}: {tied_keys} key(s) have more than one "
+                                       f"copy with the same newest {ts_column}; those copies are kept.")
 
-        # Step 4: Drop temporary view
+        # Step 3: delete the older copies
+        if rows_to_delete > 0:
+            query_str = queries["delete"]
+            exec_query(dif_spark, {}, query_str, lg, raise_on_error=True)
+            operation_metrics = get_operation_metrics_on_target_table(dif_spark, target_table_name, "DELETE", lg)
+            sync_rec["dedup_rows_deleted"] = int(operation_metrics.get("numDeletedRows", rows_to_delete) or 0)
+            if operation_metrics:
+                dedup_metrics = operation_metrics.copy()
+                dedup_metrics["target_object_name"] = target_table_name  ## to help parse the log
+                log_message(lg, "info", f"Deduplication Metrics: {json.dumps(dedup_metrics, indent=4, sort_keys=True)}")
+        else:
+            sync_rec["dedup_rows_deleted"] = 0
+            log_message(lg, "info", f"Nothing to dedup in {target_table_name}.")
+
+        # Step 4: drop the view
         query_str = f"DROP VIEW IF EXISTS {dup_view_name}"
         exec_query(dif_spark, {}, query_str, lg)
-        if lg:
-            lg.info(f"Deduplication for {target_table_name} completed: dedup_time_in_minutes {round((datetime.now() - datetime.fromisoformat(start_datetime)).total_seconds() / 60, 2)}")
-        else:
-            print(f"Deduplication for {target_table_name} completed: dedup_time_in_minutes {round((datetime.now() - datetime.fromisoformat(start_datetime)).total_seconds() / 60, 2)}")
-
-        # Step 5: Log deduplication metrics
-        metric_filter = 'DELETE'
-        operation_metrics = get_operation_metrics_on_target_table(dif_spark, target_table_name, metric_filter, lg)
-
-        if operation_metrics:
-            dedup_metrics = operation_metrics.copy()
-            dedup_metrics["target_object_name"] = target_table_name  ## to help parse the log
-            dedup_metrics_str = json.dumps(dedup_metrics, indent=4, sort_keys=True)
-            if lg:
-                lg.info(f"Deduplication Metrics: {dedup_metrics_str}")
-        else:
-            if lg:
-                lg.info(f"Nothing to dedup or no {metric_filter} operation found in Delta table history.")
+        log_message(lg, "info", f"Deduplication for {target_table_name} completed: dedup_time_in_minutes "
+                                f"{round((datetime.now() - start_datetime).total_seconds() / 60, 2)}")
         return True
     except Exception as err_text:
         function_name = inspect.currentframe().f_code.co_name
-        if lg:
-            lg.error(f"Function: {function_name} Query: {query_str} Error: {err_text}")
-        else:
-            print(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        log_message(lg, "error", f"Function: {function_name} Query: {query_str} Error: {err_text}")
         return False
 
 
@@ -1975,7 +2103,6 @@ def sync_sap_data_to_raw(dif_spark, catalog_name, source_type, source_system, da
             print(f"Sync started for table: {table_identifier}")
 
             sync_rec = init_sync_rec(df_tbl2sync)
-            vacuum_and_optimize(dif_spark, df_tbl2sync, lg)
 
             # Validate computed columns JSON if available
             if df_tbl2sync.computed_column and validate_source_system_table_data(df_tbl2sync.computed_column, lg):
@@ -1990,6 +2117,11 @@ def sync_sap_data_to_raw(dif_spark, catalog_name, source_type, source_system, da
                 lg.error(f"Sync Error: Failed to sync data to target table: {table_identifier}")
                 failed_tables.append(table_identifier)
             else:
+                # Housekeeping after the load, de-dup and post-sync SQL, only when they succeeded (fix plan D7).
+                # A failure is a warning, not a table failure. It runs before "Sync completed" so its timings
+                # stay in the table's log segment.
+                if not vacuum_and_optimize(dif_spark, df_tbl2sync, lg):
+                    lg.warning(f"Housekeeping (OPTIMIZE/VACUUM) did not complete for table: {table_identifier}")
                 lg.info(f"Sync completed for table: {table_identifier}")
 
         lg.info(f"Data sync completed for SourceType: {source_type}, SourceSystem: {source_system}, Category: {data_sync_category}, Frequency: {data_sync_frequency}. Tables: {len(df_sync_collection)}, failed: {len(failed_tables)}")
