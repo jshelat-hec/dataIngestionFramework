@@ -19,9 +19,30 @@ This file drives the fixes for the issues in `version3_project_summary.md`. Sect
 | ID | Task | Done | Notes |
 |---|---|---|---|
 | S1 | Put the workspace under git and commit the current `version3/` as the baseline. | Yes (2026-12-16) | Local repository, branch `main`. Baseline commits: `51b269d` (version2), `782f821` (version3). Remote: https://github.com/jshelat-hec/dataIngestionFramework (`origin`). `_rv.txt` (scratch query output) is not tracked. |
-| S2 | Create a scratch catalog and schema for integration tests, and a scratch timestamps table from `tbl_saphana_s4p_timestamps.sql`. | No | **[TBD: scratch catalog.schema name]** |
-| S3 | Create a scratch config: `source_system` and `saphana_source_table` rows pointing at the scratch schema, one row per test table in section 4.2. | No | Needs access to `bi_test.db_jobctl` to copy the metadata queries. |
+| S2 | Test environment: workspace, catalog and schema for integration tests. | Yes (2026-12-16) | Dev workspace `hilcorp-ops-dev.cloud.databricks.com`, CLI profile `DEV`, catalog.schema `bi_test.db_jobctl` (owner decision). See section 1.1. |
+| S3 | Test config: `source_system` and `saphana_source_table` rows for the test tables in section 4.2. | Partly | 7 table rows already exist (section 1.1). Missing scenarios need extra rows or one-off setups (section 1.1, "Gaps"). |
 | S4 | Set up a local Python environment with `pytest` and `pyspark` for the unit tests in section 4.1. | No | |
+| S5 | Deploy path for the version3 code in Dev, so a test notebook can import it. | No | The Dev repo `/Workspace/Users/jshelat@hilcorp.com/data-engineering` (Azure DevOps `data-engineering`, branch `jms_feature`) holds a version2-based `dataIngestionFramework.py`, not version3. Upload version3 to a separate workspace folder and add its root to `sys.path` in a test runner notebook. **[TBD: folder and compute to use]** |
+| S6 | Config fixes found in Dev. | No | `bkpf` has `liquid_cluster_expression = '_ATUO_'` (typo for `_AUTO_`). Version3 treats it as a column name, so `CLUSTER BY` fails and `OPTIMIZE FULL` runs every sync. Fix needs a write to `bi_test.db_jobctl.saphana_source_table`. **[TBD: owner approval]** |
+
+### 1.1 Dev test environment (read 2026-12-16)
+
+- **Connection:** `databricks ... --profile DEV`, user `jshelat@hilcorp.com`. The `DEFAULT` profile points at the same host but its login has expired.
+- **`source_system`:** one row, `saphana` / `s4p`. Target is `bi_test.db_jobctl` (the same schema as the config). Timestamps and logs schema: `bi_test.db_jobctl`. Log bucket: `hilcorp-bi-databricks-logging-dev`. `audit_columns` uses `tgt_column_nullability` correctly for both columns.
+- **Secret scope `saphana-s4p`:** keys `user`, `password`, `jdbc_url`, `jdbc_driver_class` exist.
+- **`saphana_source_table`:** 7 rows, none suspended, all `IntraDaily`, `batch_size` 1,000,000, no `partition_expression`, no `post_creation_sql`.
+
+| sync_order | Source | Target | Category | Load | Liquid cluster | Adj. min | Computed col | Post-sync SQL | Covers tests |
+|---|---|---|---|---|---|---|---|---|---|
+| 0 | `BSEG` | `bseg` | ACCT | incremental | none | 1 | No | No | I2, I4 |
+| 100 | `BKPF` | `bkpf` | ACCT | incremental | `_ATUO_` (typo, S6) | 1 | Yes | Yes | I2, I6 (post-sync part) |
+| 100 | `FAGL_011ZC` | `fagl_011zc` | ACCT | wipeNload | `VONKT_BISKT` | 0 | Yes | No | I1, I8 |
+| 100 | `/PRA/ACC_DOC_HDR` | `pra_acc_doc_hdr` | PRA | incremental | `MANDT, BUKRS, ACCT_PERIOD, DOC_NO` | 1 | No | No | I2, I8, I12 (special characters) |
+| 100 | `/PRA/ACCT_DOC` | `pra_acct_doc` | PRA | incremental | `ACCT_PERIOD, DOC_NO, LINE_NO, BUKRS` | 1 | No | No | I2, I8 |
+| 100 | `TJ30` | `tj30` | MISC | wipeNload | `MANDT, STSMA, ESTAT` | 0 | No | No | I1, I8 |
+| 100 | `TJ30T` | `tj30t` | MISC | wipeNload | `_AUTO_` | 0 | No | No | I1, I7 |
+
+**Gaps** (need an extra config row or a one-off setup): I3 (same key twice in one batch), I5 (table without a primary key), I6 `post_creation_sql` part, I9 (a table set up to fail), I10 (no matching tables, missing secret), I11 (partitioned table). No Dev table uses `partition_expression`, so D4 depends on the production count.
 
 ## 2. Decisions
 
@@ -30,7 +51,7 @@ This file drives the fixes for the issues in `version3_project_summary.md`. Sect
 | D1 | Failure semantics (3.8): what should the job do when a table fails? | Keep loading the remaining tables, then fail the job if any table failed. | Open | |
 | D2 | `exec_query` strictness (3.5): raise on error everywhere, or only on critical steps? | Add a `raise_on_error` option. Use it for `CREATE TABLE`, `TRUNCATE`, source reads, writes and the timestamp MERGE. Keep comments, tags and properties as log-and-continue. | Open | |
 | D3 | De-dup design (3.1, 3.9, 3.11). | One rewrite: delete rows older than the newest copy of their key, and only check keys loaded in this run (`zdtim_created_utc >= sync_start_time`). Keep and log exact ties instead of deleting them. | Open | |
-| D4 | Partitioning (3.7): support it or move those tables to liquid clustering? | Count the tables first. If there are few, move them to liquid clustering. Otherwise create with `PARTITIONED BY`, split multi-column expressions, and skip clustering for partitioned tables. | Open | **[TBD: count of rows with `partition_expression`]** |
+| D4 | Partitioning (3.7): support it or move those tables to liquid clustering? | Count the tables first. If there are few, move them to liquid clustering. Otherwise create with `PARTITIONED BY`, split multi-column expressions, and skip clustering for partitioned tables. | Open | Dev: 0 tables use `partition_expression`. **[TBD: production count]** |
 | D5 | Paging without a primary key (3.12). | Read such tables in one pass (no `LIMIT/OFFSET`), or require a primary key for incremental loads. | Open | |
 | D6 | Clustering (3.2): is `CLUSTER BY AUTO` intended for every table without an expression? Which syntax is correct? | Confirm `CLUSTER BY AUTO` (no parentheses) on a scratch table. | Open | |
 | D7 | Housekeeping order (3.14): move OPTIMIZE/VACUUM after the load, as in the version 2 fix? | Yes. | Open | |
@@ -150,3 +171,4 @@ Each test runs version 3 against the scratch config from S3. For load tests, com
 | 2026-12-16 | — | Plan created from the QA review. | Kiro |
 | 2026-12-16 | S1 | Local git repository created; baseline commits `51b269d` (version2) and `782f821` (version3). | Kiro |
 | 2026-12-16 | S1 | Remote `origin` added and `main` pushed to GitHub. | Kiro |
+| 2026-12-16 | S2, S3, S5, S6 | Connected to Dev (`DEV` profile); recorded the test config in section 1.1 (read-only queries). | Kiro |

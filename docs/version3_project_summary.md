@@ -2,7 +2,7 @@
 
 Status: DRAFT. Items marked **[TBD]** need input from the project owner. Based on the code in `version3/` (read 2026-12-16; static QA review added the same day, sections 3.7 to 3.14). Version 2 is documented separately in `version2_project_summary.md`; this document describes version 3 mainly by how it differs.
 
-The version 3 configuration tables live in `bi_test.db_jobctl`. That catalog is not accessible from the PROD workspace, so the configuration rows, including the metadata queries that version 3 moved out of the code, were not read. **[TBD: access to the workspace that holds `bi_test`]**
+The version 3 configuration tables live in `bi_test.db_jobctl`. That catalog is not accessible from the PROD workspace. It is accessible from the Dev workspace (`hilcorp-ops-dev`, CLI profile `DEV`), which is the test environment for version 3 fixes. The Dev configuration rows are summarised in section 1.1 of `version3_fix_plan.md`. The metadata query templates in `source_system` have not been reviewed yet.
 
 ## 1. Files in `version3/`
 
@@ -82,6 +82,8 @@ Fix: order by `zdtim_created_utc DESC` only, or put `DESC` on each column.
 Separately, a table with no `liquid_cluster_expression` now gets `CLUSTER BY NONE` followed by `CLUSTER BY AUTO` on every run. Version 2 left such tables unclustered. **[TBD: is automatic clustering intended for all tables without an expression?]**
 
 Syntax: the owner noted that `CLUSTER BY (AUTO)` is the correct syntax. The Databricks documentation gives `CLUSTER BY AUTO` without parentheses ([Use automatic liquid clustering](https://docs.databricks.com/aws/en/tables/automatic-liquid-clustering)). In the grammar `CLUSTER BY { ( column_name [, ...] ) | AUTO | NONE }`, a value in parentheses is a column list, so `CLUSTER BY (AUTO)` would most likely be read as clustering on a column named `AUTO`. Version 2 and the first branch of `sync_liquid_cluster` already generate `CLUSTER BY AUTO`. The defect is only that `_AUTO_` never reaches that branch. **[TBD: confirm the syntax, for example on a scratch table]**
+
+Config: in Dev, `bkpf` has `liquid_cluster_expression = '_ATUO_'`, a typo for `_AUTO_` (read 2026-12-16). Version 3 treats it as a column name, so `CLUSTER BY` fails, and `vacuum_and_optimize` runs `OPTIMIZE FULL` on every sync. The code does not validate the value.
 
 **Status: code correction.**
 
@@ -168,7 +170,7 @@ When the source has no primary key, `order_by_clause` is empty (line 1250). HANA
 - **Narrow timestamp format.** The adjustment in `get_target_table_timestamp` (line 947) accepts only `YYYYMMDD` or `YYYYMMDDHHMMSS`. A `TIMESTAMPL` value with a fraction, or a HANA `TIMESTAMP` string, makes the table fail on every run.
 - **Leftover token.** In `build_where_clause_for_sync`, if only timestamp1 has a value, the literal `{_tstmp_token2_}` stays in the WHERE clause and HANA returns a syntax error.
 - **NULL `batch_size`.** The read query becomes `limit None` and the table fails (line 1268). The DDL allows NULL.
-- **Config DDL example uses the wrong key.** The `audit_columns` example in `tbl_source_system.sql` uses `"nullability"` for `zdtim_updated_utc`; the code reads `tgt_column_nullability`. If the real config row copied the example, that column is created nullable. **[TBD: check the `audit_columns` config row]**
+- **Config DDL example uses the wrong key.** The `audit_columns` example in `tbl_source_system.sql` uses `"nullability"` for `zdtim_updated_utc`; the code reads `tgt_column_nullability`. If the real config row copied the example, that column is created nullable. The Dev row (`bi_test.db_jobctl.source_system`, read 2026-12-16) uses the correct key. **[TBD: check the production row]**
 - **Merge load types are ignored.** The `load_type` override honours only `wipeNload` (line 1252). The `merge-*` values listed in the DDL comment are ignored without a warning.
 - **Wrong post-sync metrics.** `run_post_sync_sql` uses a history filter that excludes `UPDATE`, and the summary reports `numDeletedRows` as "Post-sync SQL Rows". Both are wrong for UPDATE or INSERT statements, or when the SQL targets another table.
 - **Comment text "None".** `add_additional_columns` sets the comment to "None" when `tgt_column_comment` is missing (line 590), as in computed-column example 1.
@@ -183,7 +185,7 @@ When the source has no primary key, `order_by_clause` is empty (line 1250). HANA
 2. Access to `bi_test.db_jobctl` to document the config rows and metadata queries.
 3. Should tables without a `liquid_cluster_expression` be clustered automatically (3.2)?
 4. How many config rows set `partition_expression`, and should those tables move to liquid clustering (3.7)?
-5. Does the `audit_columns` config row use `tgt_column_nullability` or `nullability` for `zdtim_updated_utc` (3.14)?
+5. Does the production `audit_columns` config row use `tgt_column_nullability` or `nullability` for `zdtim_updated_utc` (3.14)? Dev uses the correct key.
 
 ## 5. To-do list
 
