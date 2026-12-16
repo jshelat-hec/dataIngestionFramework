@@ -1,6 +1,6 @@
 # Data Ingestion Framework (DIF) - Version 3 Fix Plan
 
-Status: DRAFT, created 2026-12-16. No code has been changed yet.
+Status: DRAFT, created 2026-12-16. Batch 1 code modified and tested (commit `98da7b8`); batches 2 to 6 not started.
 
 This file drives the fixes for the issues in `version3_project_summary.md`. Section numbers in the "Issue" column (for example 3.1) refer to that file. Line numbers refer to `version3/dataIngestionFramework.py` as read on 2026-12-16 and will move as code changes.
 
@@ -61,16 +61,16 @@ This file drives the fixes for the issues in `version3_project_summary.md`. Sect
 
 ### Batch 1: error reporting
 
-Commit: —
+Commit: `98da7b8`. Unit tests: `tests/unit/test_batch1_error_reporting.py`, 15 passed (run 2026-12-16 with `uvx --with pandas pytest tests/unit`); 13 of them fail against baseline `782f821`, so they detect the original bugs. Dev run: `181520969089645` ("dif_version3 batch 1 tests (I9, I10, I1)", spec `tests/dev/batch1_runs.json`), deployed code identical to `98da7b8`.
 
 | ID | Issue | Change | Depends on | Tests | Code modified | Tested |
 |---|---|---|---|---|---|---|
-| 1.1 | 3.8 | Track failed tables in `sync_sap_data_to_raw`; after the loop, signal failure to the job. Replace `exit(status)` in `sap2databricks_raw_layer_main.py` with an exception or `dbutils.notebook.exit()`. | D1 | I9, I10 | No | No |
-| 1.2 | 2.4 | In the `finally` block, call `parse_sync_log` only when `file_handler` is set, so the original return value or exception is kept. | — | U4, I10 | No | No |
-| 1.3 | 3.4 | `extract_sync_log_segments`: when a new "Sync started" line appears while a segment is open, close the open segment as failed and continue, instead of returning. | — | U1, I9 | No | No |
-| 1.4 | 3.5 | Add `raise_on_error` to `exec_query` and use it for the critical steps in D2. Make `create_target_table` return False when `CREATE TABLE` fails. | D2 | U5, I1, I9 | No | No |
-| 1.5 | 2.4 | In `load_data_from_source_system`, log the outer exception with `lg.error` (not `print`), set `sync_rec["error"]`, and log the Sync Summary for failed tables too. | — | I9 | No | No |
-| 1.6 | 3.14 | Add the `lg is None` check in `get_target_table_timestamp`, `run_post_sync_sql` and `dedup_target_table`. | — | U5 | No | No |
+| 1.1 | 3.8 | Track failed tables in `sync_sap_data_to_raw`; after the loop, signal failure to the job. Replace `exit(status)` in `sap2databricks_raw_layer_main.py` with an exception or `dbutils.notebook.exit()`. | D1 | I9, I10 | Yes (2026-12-16, `98da7b8`) | Yes (2026-12-16, unit `test_1_1_*`, I9, I10). The job fails with a generic `RuntimeError`; the cause ("No tables found", "Secret does not exist ...") is printed in the notebook output, not in the error message. |
+| 1.2 | 2.4 | In the `finally` block, call `parse_sync_log` only when `file_handler` is set, so the original return value or exception is kept. | — | U4, I10 | Yes (2026-12-16, `98da7b8`) | Yes (2026-12-16, unit `test_1_2_*`, I10) |
+| 1.3 | 3.4 | `extract_sync_log_segments`: when a new "Sync started" line appears while a segment is open, close the open segment as failed and continue, instead of returning. | — | U1, I9 | Yes (2026-12-16, `98da7b8`). Also adds a "Sync Status" column and decodes logged JSON with a JSON decoder, so braces in error text don't break parsing. | Yes (2026-12-16, U1, I9) |
+| 1.4 | 3.5 | Add `raise_on_error` to `exec_query` and use it for the critical steps in D2. Make `create_target_table` return False when `CREATE TABLE` fails. | D2 | U5, I1, I9 | Yes (2026-12-16, `98da7b8`). Used for `CREATE TABLE`, `TRUNCATE`, source reads and counts, the timestamp MERGE, and the target count. | Partly (2026-12-16, U5, I1 normal run, I9). A failed `TRUNCATE` is not yet exercised (see 2.3). |
+| 1.5 | 2.4 | In `load_data_from_source_system`, log the outer exception with `lg.error` (not `print`), set `sync_rec["error"]`, and log the Sync Summary for failed tables too. | — | I9 | Yes (2026-12-16, `98da7b8`). `sync_rec["error"]` names the failing step. | Yes (2026-12-16, unit `test_1_5_*`, I9) |
+| 1.6 | 3.14 | Add the `lg is None` check in `get_target_table_timestamp`, `run_post_sync_sql` and `dedup_target_table`. | — | U5 | Yes (2026-12-16, `98da7b8`), via a `log_message` helper. Also fixes the missing `f` prefix in the de-dup log message. | Yes (2026-12-16, U5) |
 
 ### Batch 2: data correctness
 
@@ -137,11 +137,11 @@ Commit: —
 
 | ID | Covers | What it checks | Passing |
 |---|---|---|---|
-| U1 | `extract_sync_log_segments` | A log with a failed table in the middle returns segments for the tables before and after it, plus the failed one. | No |
+| U1 | `extract_sync_log_segments` | A log with a failed table in the middle returns segments for the tables before and after it, plus the failed one. | Yes (2026-12-16, `test_u1_*`) |
 | U2 | `build_where_clause_for_sync`, timestamp checks | Correct WHERE clause with no tokens, one token, both tokens, and empty or NULL expressions. | No |
 | U3 | Timestamp adjustment | `YYYYMMDD`, `YYYYMMDDHHMMSS`, `TIMESTAMPL` with a fraction, and a HANA `TIMESTAMP` string. | No |
-| U4 | `parse_sync_log`, `format_sync_log_metrics_df`, `finally` path | A sample log parses into the expected rows and formatted columns; no crash when there is no log file. | No |
-| U5 | `exec_query`, `build_column_clause` and helpers | `raise_on_error` raises; the default logs and returns `None`; the column lists and join clauses match expected strings. | No |
+| U4 | `parse_sync_log`, `format_sync_log_metrics_df`, `finally` path | A sample log parses into the expected rows and formatted columns; no crash when there is no log file. | Partly (2026-12-16): parsing and the `finally` path are covered (`test_u1_parse_*`, `test_1_2_*`); `format_sync_log_metrics_df` is not. |
+| U5 | `exec_query`, `build_column_clause` and helpers | `raise_on_error` raises; the default logs and returns `None`; the column lists and join clauses match expected strings. | Partly (2026-12-16): `exec_query`, `log_message` and `create_target_table` are covered (`test_u5_*`); `build_column_clause` and the helpers are not. |
 | U6 | `audit_columns` validation | NULL, `[]`, invalid JSON, and a missing key are rejected; the standard two-column config passes. | No |
 | U7 | Config edge cases | NULL `batch_size`, unsupported `load_type`, unexpected widget values. | No |
 
@@ -151,7 +151,7 @@ Each test runs version 3 against the scratch config from S3. For load tests, com
 
 | ID | Test table / scenario | What it checks | Passing |
 |---|---|---|---|
-| I1 | `wipeNload` table, first load and reload; one run with `TRUNCATE` made to fail | Table created with comments, tags, computed and audit columns; reload replaces rows; a failed `TRUNCATE` stops the table. | No |
+| I1 | `wipeNload` table, first load and reload; one run with `TRUNCATE` made to fail | Table created with comments, tags, computed and audit columns; reload replaces rows; a failed `TRUNCATE` stops the table. | Partly (2026-12-16, run `181520969089645`): MISC run succeeded; `tj30t` history shows `TRUNCATE` then `WRITE` of 1,063 rows and the table holds 1,063 rows. Table creation and a failed `TRUNCATE` are not tested yet. |
 | I2 | Incremental table with a primary key, two runs with source changes between them | Only changed rows are read; after de-dup each key has one row, the newest. | No |
 | I3 | Incremental table with the same key twice in one batch | De-dup never deletes every copy of a key. | No |
 | I4 | Large incremental table | De-dup only checks keys loaded in this run (check the query plan or the run time). | No |
@@ -159,8 +159,8 @@ Each test runs version 3 against the scratch config from S3. For load tests, com
 | I6 | Table with `post_creation_sql` and `post_sync_sql` | `post_creation_sql` runs in Databricks; post-sync metrics are correct. | No |
 | I7 | Table with `liquid_cluster_expression = '_AUTO_'` | `clusterByAuto` is true after the run. | No |
 | I8 | Table with explicit cluster keys, two runs | Keys applied on the first run; second run does not run `OPTIMIZE FULL` or change the clustering. | No |
-| I9 | A run with one table set up to fail between two good tables | The failed table is logged with its error and summary; the tables after it appear in the parsed summary. | No |
-| I10 | A run with no matching tables, and one with a missing secret | The job reports failure with the real error, not `AttributeError`. | No |
+| I9 | A run with one table set up to fail between two good tables | The failed table is logged with its error and summary; the tables after it appear in the parsed summary. | Yes (2026-12-16, run `181520969089645`, notebook `test_batch1_failures`): failure injected for `tj30` (first MISC table); `tj30` reported failed with its error, `tj30t` completed (1,063 rows), run returned False, "Failed tables" line logged. MISC has no table before `tj30`. |
+| I10 | A run with no matching tables, and one with a missing secret | The job reports failure with the real error, not `AttributeError`. | Yes (2026-12-16, run `181520969089645`): both tasks failed with `RuntimeError`, no `AttributeError`. The cause is in the notebook output, not in the error message (see 1.1). |
 | I11 | Table with `partition_expression` | Per D4: loads succeed, and clustering is handled correctly. | No |
 | I12 | Renamed `prod_raw.sap` columns (copy of one affected table) | Column map matches all columns; no "not found" warnings; existing rows unchanged. | No |
 
@@ -175,3 +175,5 @@ Each test runs version 3 against the scratch config from S3. For load tests, com
 | 2026-12-16 | S6 | `bkpf` liquid cluster value corrected from `_ATUO_` to `_AUTO_` in Dev config. | Owner (verified by Kiro) |
 | 2026-12-16 | S5 | Dev test harness added (`tests/dev/`); baseline version3 deployed to `dif_version3`; read-only smoke run passed. | Kiro |
 | 2026-12-16 | S5 | Cross-check: exported `dif_version3` code from Dev; `dataIngestionFramework.py` and `sap2databricks_raw_layer_main` match baseline `782f821` line for line. | Kiro |
+| 2026-12-16 | Batch 1 | Code (items 1.1–1.6), unit tests and Dev tests committed in `98da7b8`; Dev run `181520969089645`. | Kiro (earlier session) |
+| 2026-12-16 | Batch 1 | Verified: deployed Dev code matches `98da7b8`; 15 unit tests pass (13 fail on baseline); Dev run results checked; status columns updated. | Kiro |

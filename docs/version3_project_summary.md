@@ -62,6 +62,7 @@ Removed compared with version 2: applying `partition_expression` after the first
 ### 2.4 Failure handling
 - `load_data_from_source_system` catches every exception, so a failed table no longer stops the run. This matches the version 2 decision.
 - The error from that outer `except` is printed, not logged, so it is not in the log file. `sync_rec["error"]` is still never set.
+- **Fixed 2026-12-16 (commit `98da7b8`, fix plan items 1.1, 1.2 and 1.5):** the outer error is logged and stored in `sync_rec["error"]` with the failing step, the Sync Summary is logged for failed tables too, the run returns False when any table fails, and the `finally` block parses the log only when logging was set up. The bullets below describe the baseline.
 - `sync_sap_data_to_raw` still returns True after the loop, and the `finally` block still calls `parse_sync_log` outside the `if file_handler` check. The job therefore never sees failed tables (see 3.8). When `file_handler` is `None`, for example on the "No tables found" path (line 1905) or when the secret lookup fails, line 1956 raises `AttributeError`. That exception replaces the intended `return False`, so the run fails with an unrelated error.
 
 ### 2.5 Run summary
@@ -101,7 +102,7 @@ Fix: pass `{}` (or `None`) at this call, as the other Databricks-side calls do. 
 
 A table skipped by the `continue` for invalid `computed_column` JSON in `sync_sap_data_to_raw` also never logs "Sync completed", so it triggers the same problem.
 
-**Status: code correction.**
+**Status: fixed and tested (2026-12-16, commit `98da7b8`, fix plan item 1.3).**
 
 ### 3.5 Medium: errors swallowed by `exec_query`
 Because `exec_query` returns `None` instead of raising, some failures go unnoticed:
@@ -109,7 +110,7 @@ Because `exec_query` returns `None` instead of raising, some failures go unnotic
 - A failed `TRUNCATE` for a `wipeNload` table is ignored, so the new rows are appended on top of the old ones. De-duplication cleans this up only if the table has a primary key (and see 3.1).
 - `set_target_table_properties`, the comment and tag steps, `sync_liquid_cluster` and `post_sync_sql` all ignore failures.
 
-**Status: code correction.**
+**Status: partly fixed (2026-12-16, commit `98da7b8`, fix plan item 1.4).** `CREATE TABLE`, `TRUNCATE`, source reads and counts, the timestamp MERGE and the target count now raise on error. Per decision D2, properties, comments, tags, clustering and post-sync SQL still log and continue. The failed-`TRUNCATE` case is not yet tested (fix plan 2.3).
 
 ### 3.6 Medium: column names change for existing tables
 Version 2 replaced `/` with `_` in column names. Version 3 keeps the SAP names. Run against the existing `prod_raw.sap` tables, the column map would not match columns such as `/SAPF15/STATUS` to `_SAPF15_STATUS`. Those source columns would be reported as missing from the target and not loaded, and the existing target columns would be NULL for new rows.
@@ -133,7 +134,7 @@ Impact depends on how many config rows set `partition_expression`. **[TBD: count
 
 Fix: raise an exception when any table failed, or use `dbutils.notebook.exit()`.
 
-**Status: open (QA 2026-12-16).**
+**Status: fixed and tested (2026-12-16, commit `98da7b8`, fix plan item 1.1).** All tables still run; the notebook then raises `RuntimeError` if any table failed or the run could not start. The error message is generic; the cause is in the notebook output.
 
 ### 3.9 Medium: de-duplication can delete every copy of a key
 The `DELETE` in `dedup_target_table` (line 1598) matches on primary key plus audit timestamps. If the `rn = 1` row and an `rn > 1` row have the same timestamps, both are deleted. Rows written in the same commit get the same `current_timestamp()`, so this happens when a key appears twice in one batch. The fix for 3.1 does not fix this. It needs a unique row identifier or a rewrite of the delete step.
