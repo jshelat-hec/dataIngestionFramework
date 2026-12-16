@@ -48,8 +48,8 @@ This file drives the fixes for the issues in `version3_project_summary.md`. Sect
 
 | ID | Question | Recommendation | Decision | Decided by / date |
 |---|---|---|---|---|
-| D1 | Failure semantics (3.8): what should the job do when a table fails? | Keep loading the remaining tables, then fail the job if any table failed. | Open | |
-| D2 | `exec_query` strictness (3.5): raise on error everywhere, or only on critical steps? | Add a `raise_on_error` option. Use it for `CREATE TABLE`, `TRUNCATE`, source reads, writes and the timestamp MERGE. Keep comments, tags and properties as log-and-continue. | Open | |
+| D1 | Failure semantics (3.8): what should the job do when a table fails? | Keep loading the remaining tables, then fail the job if any table failed. | Accepted as recommended | Owner, 2026-12-16 |
+| D2 | `exec_query` strictness (3.5): raise on error everywhere, or only on critical steps? | Add a `raise_on_error` option. Use it for `CREATE TABLE`, `TRUNCATE`, source reads, writes and the timestamp MERGE. Keep comments, tags and properties as log-and-continue. | Accepted as recommended | Owner, 2026-12-16 |
 | D3 | De-dup design (3.1, 3.9, 3.11). | One rewrite: delete rows older than the newest copy of their key, and only check keys loaded in this run (`zdtim_created_utc >= sync_start_time`). Keep and log exact ties instead of deleting them. | Open | |
 | D4 | Partitioning (3.7): support it or move those tables to liquid clustering? | Count the tables first. If there are few, move them to liquid clustering. Otherwise create with `PARTITIONED BY`, split multi-column expressions, and skip clustering for partitioned tables. | Open | Dev: 0 tables use `partition_expression`. **[TBD: production count]** |
 | D5 | Paging without a primary key (3.12). | Read such tables in one pass (no `LIMIT/OFFSET`), or require a primary key for incremental loads. | Open | |
