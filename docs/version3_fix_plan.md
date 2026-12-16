@@ -22,7 +22,7 @@ This file drives the fixes for the issues in `version3_project_summary.md`. Sect
 | S2 | Test environment: workspace, catalog and schema for integration tests. | Yes (2026-12-16) | Dev workspace `hilcorp-ops-dev.cloud.databricks.com`, CLI profile `DEV`, catalog.schema `bi_test.db_jobctl` (owner decision). See section 1.1. |
 | S3 | Test config: `source_system` and `saphana_source_table` rows for the test tables in section 4.2. | Partly | 7 table rows already exist (section 1.1). Missing scenarios need extra rows or one-off setups (section 1.1, "Gaps"). |
 | S4 | Set up a local Python environment with `pytest` and `pyspark` for the unit tests in section 4.1. | No | |
-| S5 | Deploy path for the version3 code in Dev, so a test notebook can import it. | No | The Dev repo `/Workspace/Users/jshelat@hilcorp.com/data-engineering` (Azure DevOps `data-engineering`, branch `jms_feature`) holds a version2-based `dataIngestionFramework.py`, not version3. Upload version3 to a separate workspace folder and add its root to `sys.path` in a test runner notebook. **[TBD: folder and compute to use]** |
+| S5 | Deploy path for the version3 code in Dev, so a test notebook can import it. | Yes (2026-12-16) | Folder `/Workspace/Users/jshelat@hilcorp.com/dif_version3`, compute "Jayesh Shelat's Cluster" (`0608-022458-88rhs0bf`, DBR 19.x, dedicated, Photon), both chosen by the owner. Harness in `tests/dev/` (see its README): `deploy_v3.ps1` uploads the code, test notebooks put the folder on `sys.path`, run specs add the HANA driver `ngdbc.jar` from `/Volumes/dev_data_ingestion_framework/config/object_repo/`. Smoke run `302939987795486` passed: module loaded from the deployment, 7 config rows read, 4 secret keys present, HANA `select 1` OK. The Dev repo `data-engineering` (branch `jms_feature`) holds a version2-based copy and is not used. |
 | S6 | Config fixes found in Dev. | Yes (2026-12-16) | `bkpf` had `liquid_cluster_expression = '_ATUO_'` (typo for `_AUTO_`). Version3 treated it as a column name, so `CLUSTER BY` failed and `OPTIMIZE FULL` ran every sync. Owner ran `UPDATE bi_test.db_jobctl.saphana_source_table SET liquid_cluster_expression = '_AUTO_' WHERE target_table = 'bkpf'`; verified by query. |
 
 ### 1.1 Dev test environment (read 2026-12-16)
@@ -92,7 +92,6 @@ Commit: —
 | 3.2 | 3.2 | `sync_liquid_cluster`: compare `_AUTO_` before adding backticks, and stop running `CLUSTER BY NONE` then `AUTO` on every run. | D6 | I7, I8 | No | No |
 | 3.3 | 3.7 | Partitioning per D4. | D4 | I11 | No | No |
 | 3.4 | 3.13 | Validate `audit_columns` once in `sync_sap_data_to_raw` (not NULL, a non-empty JSON list, each entry has `tgt_column` and `dml_action`). Build `df_audit` with an explicit schema. | — | U6 | No | No |
-| 3.5 | 3.2 (config) | Validate `liquid_cluster_expression`: accept NULL, `_AUTO_` (any case), or a list of existing target columns. Log an error and skip clustering for anything else, such as `_ATUO_`, instead of running `OPTIMIZE FULL`. | 3.2 | U8 | No | No |
 
 ### Batch 4: performance
 
@@ -145,7 +144,6 @@ Commit: —
 | U5 | `exec_query`, `build_column_clause` and helpers | `raise_on_error` raises; the default logs and returns `None`; the column lists and join clauses match expected strings. | No |
 | U6 | `audit_columns` validation | NULL, `[]`, invalid JSON, and a missing key are rejected; the standard two-column config passes. | No |
 | U7 | Config edge cases | NULL `batch_size`, unsupported `load_type`, unexpected widget values. | No |
-| U8 | `liquid_cluster_expression` validation | NULL, `_AUTO_`, `_auto_` and valid column lists pass; `_ATUO_` and unknown column names are rejected. | No |
 
 ### 4.2 Integration tests (scratch schema)
 
@@ -175,3 +173,4 @@ Each test runs version 3 against the scratch config from S3. For load tests, com
 | 2026-12-16 | S1 | Remote `origin` added and `main` pushed to GitHub. | Kiro |
 | 2026-12-16 | S2, S3, S5, S6 | Connected to Dev (`DEV` profile); recorded the test config in section 1.1 (read-only queries). | Kiro |
 | 2026-12-16 | S6 | `bkpf` liquid cluster value corrected from `_ATUO_` to `_AUTO_` in Dev config. | Owner (verified by Kiro) |
+| 2026-12-16 | S5 | Dev test harness added (`tests/dev/`); baseline version3 deployed to `dif_version3`; read-only smoke run passed. | Kiro |

@@ -1,0 +1,47 @@
+# Deploys version3 code and the Dev test notebooks to the Dev Databricks workspace.
+#
+# Workspace layout (WorkspaceRoot):
+#   sap_databricks_sync_sdk/src/dataIngestionFramework.py      (workspace file)
+#   sap_databricks_sync_sdk/src/sap2databricks_raw_layer_main  (notebook)
+#   tests/smoke_v3                                              (notebook)
+#   tests/run_v3_sync                                           (notebook)
+#
+# The test notebooks add WorkspaceRoot to sys.path, so the import
+# "from sap_databricks_sync_sdk.src.dataIngestionFramework import *" resolves to this copy.
+#
+# Usage: pwsh tests/dev/deploy_v3.ps1 [-Profile DEV] [-WorkspaceRoot /Workspace/Users/<user>/dif_version3]
+
+param(
+    [string]$Profile = "DEV",
+    [string]$WorkspaceRoot = "/Workspace/Users/jshelat@hilcorp.com/dif_version3"
+)
+
+$ErrorActionPreference = "Stop"
+$repoRoot = Resolve-Path (Join-Path $PSScriptRoot "..\..")
+
+function Invoke-Dbx {
+    param([string[]]$CliArgs)
+    & databricks @CliArgs --profile $Profile
+    if ($LASTEXITCODE -ne 0) { throw "databricks $($CliArgs -join ' ') failed with exit code $LASTEXITCODE" }
+}
+
+Invoke-Dbx @("workspace", "mkdirs", "$WorkspaceRoot/sap_databricks_sync_sdk/src")
+Invoke-Dbx @("workspace", "mkdirs", "$WorkspaceRoot/tests")
+
+# Library module: imported as a workspace file
+Invoke-Dbx @("workspace", "import", "$WorkspaceRoot/sap_databricks_sync_sdk/src/dataIngestionFramework.py",
+    "--file", "$repoRoot\version3\dataIngestionFramework.py", "--format", "AUTO", "--overwrite")
+
+# Notebooks
+$notebooks = @(
+    @{ Local = "$repoRoot\version3\sap2databricks_raw_layer_main.py"; Remote = "$WorkspaceRoot/sap_databricks_sync_sdk/src/sap2databricks_raw_layer_main" },
+    @{ Local = "$repoRoot\tests\dev\smoke_v3.py";                    Remote = "$WorkspaceRoot/tests/smoke_v3" },
+    @{ Local = "$repoRoot\tests\dev\run_v3_sync.py";                 Remote = "$WorkspaceRoot/tests/run_v3_sync" }
+)
+foreach ($nb in $notebooks) {
+    Invoke-Dbx @("workspace", "import", $nb.Remote, "--file", $nb.Local, "--format", "SOURCE", "--language", "PYTHON", "--overwrite")
+}
+
+$commit = (git -C $repoRoot rev-parse --short HEAD)
+$dirty = if (git -C $repoRoot status --porcelain -- version3 tests) { " (with uncommitted changes)" } else { "" }
+Write-Host "Deployed version3 from commit $commit$dirty to $WorkspaceRoot"
