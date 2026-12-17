@@ -1,0 +1,69 @@
+{
+  "run_name": "dif_version3 2.3 and 4.2 tests (failed TRUNCATE, write metrics)",
+  "timeout_seconds": 3600,
+  "tasks": [
+    {
+      "task_key": "I1_failed_truncate_and_write_metrics",
+      "existing_cluster_id": "0608-022458-88rhs0bf",
+      "notebook_task": {
+        "notebook_path": "/Workspace/Users/jshelat@hilcorp.com/dif_version3/tests/test_item2_3_truncate_failure",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "catalog_name": "bi_test.db_jobctl",
+          "source_type": "saphana",
+          "source_system": "s4p",
+          "data_sync_category": "MISC",
+          "data_sync_frequency": "IntraDaily",
+          "fail_table": "tj30"
+        }
+      },
+      "libraries": [
+        { "jar": "/Volumes/dev_data_ingestion_framework/config/object_repo/ngdbc.jar" }
+      ]
+    },
+    {
+      "task_key": "misc_normal_run",
+      "depends_on": [ { "task_key": "I1_failed_truncate_and_write_metrics" } ],
+      "run_if": "ALL_DONE",
+      "existing_cluster_id": "0608-022458-88rhs0bf",
+      "notebook_task": {
+        "notebook_path": "/Workspace/Users/jshelat@hilcorp.com/dif_version3/tests/test_batch2_sync_runs",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "catalog_name": "bi_test.db_jobctl",
+          "source_type": "saphana",
+          "source_system": "s4p",
+          "data_sync_category": "MISC",
+          "data_sync_frequency": "IntraDaily",
+          "tables": "",
+          "runs": "1"
+        }
+      },
+      "libraries": [
+        { "jar": "/Volumes/dev_data_ingestion_framework/config/object_repo/ngdbc.jar" }
+      ]
+    },
+    {
+      "task_key": "pra_acc_doc_hdr_incremental_run",
+      "depends_on": [ { "task_key": "misc_normal_run" } ],
+      "run_if": "ALL_DONE",
+      "existing_cluster_id": "0608-022458-88rhs0bf",
+      "notebook_task": {
+        "notebook_path": "/Workspace/Users/jshelat@hilcorp.com/dif_version3/tests/test_batch2_sync_runs",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "catalog_name": "bi_test.db_jobctl",
+          "source_type": "saphana",
+          "source_system": "s4p",
+          "data_sync_category": "PRA",
+          "data_sync_frequency": "IntraDaily",
+          "tables": "pra_acc_doc_hdr",
+          "runs": "1"
+        }
+      },
+      "libraries": [
+        { "jar": "/Volumes/dev_data_ingestion_framework/config/object_repo/ngdbc.jar" }
+      ]
+    }
+  ]
+}

@@ -1198,16 +1198,23 @@ def get_source_table_timestamp(dif_spark: SparkSession, jdbc_options: dict, df_t
         return False
 
 
+# Number of recent Delta history entries read for operation metrics (fix plan 4.2). Enough to step over
+# commits that predictive optimization or other housekeeping may add between a write and the metrics read.
+OPERATION_METRICS_HISTORY_LIMIT = 20
+
+
 def get_operation_metrics_on_target_table(dif_spark: SparkSession, target_table_name: str, metric_filter: Optional[str] = None, lg: logging.Logger = None) -> dict:
     """
-    Retrieves the latest operation metrics from a Delta table based on load type.
+    Retrieves the metrics of the latest matching operation from a Delta table.
+    Reads only the most recent OPERATION_METRICS_HISTORY_LIMIT history entries (fix plan 4.2), then takes the
+    newest one whose operation matches the filter.
     Args:
         dif_spark (SparkSession): Active Spark session
         target_table_name (str): Name of the Delta table
-        metric_filter (str): Optional filter
+        metric_filter (str): Optional operation name, e.g. "WRITE" or "DELETE"
         lg (logging.Logger): log file handle
     Returns:
-        dict: Dictionary containing the operation metrics of the latest relevant operation.
+        dict: Dictionary containing the operation metrics of the latest relevant operation, or {} if none matched.
     """
     try:
         if not metric_filter:
@@ -1218,9 +1225,9 @@ def get_operation_metrics_on_target_table(dif_spark: SparkSession, target_table_
         # Load Delta Table
         tgt_table_name = DeltaTable.forName(dif_spark, target_table_name)
 
-        # Retrieve the latest operation matching the filter
-        last_operation = (tgt_table_name.history().filter(operation_filter).orderBy("version", ascending=False).select(
-            "operationMetrics").first())
+        # Retrieve the latest operation matching the filter among the most recent history entries
+        last_operation = (tgt_table_name.history(OPERATION_METRICS_HISTORY_LIMIT).filter(operation_filter)
+                          .orderBy("version", ascending=False).select("operationMetrics").first())
         # Handle case where no matching operation is found
         if last_operation is None:
             return {}
@@ -1323,6 +1330,7 @@ def sync_table_data(dif_spark: SparkSession, jdbc_options: dict, df_tbl2sync: Ro
     offset_value = 0
     write_end_time = None
     target_table_name = f"{df_tbl2sync.target_catalog}.{df_tbl2sync.target_schema}.{df_tbl2sync.target_table}"
+    step = "build column lists"     # named in sync_rec["error"] when a step fails (fix plan 2.3)
     try:
         select_column_list = get_src_columns_as_list(df_column_map, "src")
         add_columns = get_src_additional_columns_as_list(df_column_map, "", "asc", '', "Yes")
@@ -1339,6 +1347,7 @@ def sync_table_data(dif_spark: SparkSession, jdbc_options: dict, df_tbl2sync: Ro
         sync_rec['load_type'] = df_tbl2sync.load_type if df_tbl2sync.load_type == 'wipeNload' else sync_rec['load_type']
 
         ## get record count from source table
+        step = "count source rows"
         query_str = f'select count(*) as record_count from {df_tbl2sync.source_schema}."{df_tbl2sync.source_table}"'
         df_count = exec_query(dif_spark, jdbc_options, query_str, lg, raise_on_error=True)
         row_data = df_count.collect()
@@ -1351,11 +1360,13 @@ def sync_table_data(dif_spark: SparkSession, jdbc_options: dict, df_tbl2sync: Ro
                                        f"is not supported and is ignored; use liquid_cluster_expression instead.")
 
         ## time before the first write, from Spark, so de-dup can find the keys loaded in this run
+        step = "read load start time"
         df_now = exec_query(dif_spark, {}, "select unix_micros(current_timestamp()) as now_micros", lg, raise_on_error=True)
         sync_rec['load_start_utc_micros'] = int(df_now.collect()[0][0])
 
         ## truncate target table to wipe and load data; a failed truncate stops the table before any rows are written
         if sync_rec['load_type'] == 'wipeNload':
+            step = "truncate target table"
             trunc_query = f"truncate table {target_table_name}"
             exec_query(dif_spark, {}, trunc_query, lg, raise_on_error=True)
 
@@ -1374,13 +1385,20 @@ def sync_table_data(dif_spark: SparkSession, jdbc_options: dict, df_tbl2sync: Ro
                 sync_rec['sync_start_time'] = read_start_time
 
             ## read data from source table
+            step = f"read source rows at offset {offset_value}"
             df_source = exec_query(dif_spark, jdbc_options, read_query, lg, raise_on_error=True)
 
             if read_count > 0:
+                step = f"write rows at offset {offset_value}"
                 df_source.write.format("delta").mode("append").option("mergeSchema", "true").saveAsTable(target_table_name)
 
                 write_end_time = datetime.now().isoformat()
-                operation_metrics = get_operation_metrics_on_target_table(dif_spark, target_table_name, None, lg)
+                ## metrics of the batch just written: latest WRITE among recent history entries (fix plan 4.2)
+                step = f"read write metrics at offset {offset_value}"
+                operation_metrics = get_operation_metrics_on_target_table(dif_spark, target_table_name, "WRITE", lg)
+                if "numOutputRows" not in operation_metrics:
+                    raise RuntimeError(f"No WRITE operation with numOutputRows in the last "
+                                       f"{OPERATION_METRICS_HISTORY_LIMIT} history entries of {target_table_name}")
 
                 ## update insert count
                 inserted_count = int(operation_metrics["numOutputRows"])
@@ -1400,8 +1418,8 @@ def sync_table_data(dif_spark: SparkSession, jdbc_options: dict, df_tbl2sync: Ro
         return True
     except Exception as err_text:
         function_name = inspect.currentframe().f_code.co_name
-        sync_rec['error'] = f"{function_name}: {err_text}"
-        log_message(lg, "error", f"Function: {function_name} Error: {err_text}")
+        sync_rec['error'] = f"{function_name} ({step}): {err_text}"
+        log_message(lg, "error", f"Function: {function_name} Step: {step} Error: {err_text}")
         return False
 
 
