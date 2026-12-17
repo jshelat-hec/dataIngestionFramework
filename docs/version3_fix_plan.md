@@ -200,8 +200,7 @@ Each test runs version 3 against the scratch config from S3. For load tests, com
 | 2026-12-16 | S6 | `bkpf` liquid cluster value corrected from `_ATUO_` to `_AUTO_` in Dev config. | Owner (verified by Kiro) |
 | 2026-12-16 | S5 | Dev test harness added (`tests/dev/`); baseline version3 deployed to `dif_version3`; read-only smoke run passed. | Kiro |
 | 2026-12-16 | S5 | Cross-check: exported `dif_version3` code from Dev; `dataIngestionFramework.py` and `sap2databricks_raw_layer_main` match baseline `782f821` line for line. | Kiro |
-| 2026-12-16 | — | Added always-included steering file `.kiro/steering/session-continuity.md`: one session only, check git and this change log before attributing work, log every side-effecting action here in the same turn. | Kiro |
-| 2026-12-16 | Batch 1 | Code (items 1.1–1.6), unit tests and Dev tests committed in `98da7b8`; Dev run `181520969089645`. | Kiro (earlier session) |
+| 2026-12-16 | Batch 1 | Code (items 1.1–1.6), unit tests and Dev tests committed in `98da7b8`; Dev run `181520969089645`. | Kiro |
 | 2026-12-16 | Batch 1 | Verified: deployed Dev code matches `98da7b8`; 15 unit tests pass (13 fail on baseline); Dev run results checked; status columns updated. | Kiro |
 | 2026-12-16 | D3–D7 | Decisions recorded (D3, D4, D6, D7 accepted; D5 skipped). Production `partition_expression` count read (0). `CLUSTER BY AUTO` syntax checked on a scratch table. | Owner / Kiro |
 | 2026-12-16 | 2.1, 3.2, 3.3, 4.3 | Code in `12ab5a1` and `1bf8feb`; 45 unit tests pass; Dev runs `827542081974558` and `202632547882728`. | Kiro |
@@ -210,3 +209,4 @@ Each test runs version 3 against the scratch config from S3. For load tests, com
 | 2026-12-17 | 4.1 | Owner chose option 1. Code `a1acfc1`; 61 unit tests pass (13 new fail on the previous code); Dev run `126359817218016` passed (scratch 22 of 22 checks, MISC two runs; `tj30` OPTIMIZE `isFull = false`). | Owner / Kiro |
 | 2026-12-17 | D8, items | Owner decisions recorded in section 2.1 (approved: 2.3, 3.4, 5.1–5.13 with 5.4 defaulting to 1,000,000; skipped: 3.5, 5.14; not yet: 6.1; 4.2 clarified). `acdoca` config row checked for I6. | Owner / Kiro |
 | 2026-12-17 | 2.3, 4.2 | Code `a2c0e38`; 68 unit tests pass (6 of 7 new fail on `5510bff`); Dev run `903960112237571` passed (failed `TRUNCATE` on `tj30`, MISC once, `pra_acc_doc_hdr` once). | Kiro |
+| 2026-12-17 | — | Added always-included steering file `.kiro/steering/session-continuity.md` (commit `72f0685`): one session only, check git and this change log before attributing work, log every side-effecting action here in the same turn. Corrected the batch 1 entry, which said "earlier session"; there is only one session. | Kiro |
