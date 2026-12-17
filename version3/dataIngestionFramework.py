@@ -114,6 +114,18 @@ def get_batch_size(df_tbl2sync: Row, lg: Optional[logging.Logger] = None) -> int
     return DEFAULT_BATCH_SIZE
 
 
+def escape_sql_string(text) -> str:
+    """
+    Escape text for a Spark SQL string literal in single or double quotes: backslash first, then both quote
+    characters (fix plan 5.15). Used for table and column comments.
+    Args:
+        text: value to escape; None is treated as ""
+    Returns:
+        str: escaped text, without the surrounding quotes
+    """
+    return str(text if text is not None else "").replace("\\", "\\\\").replace("'", "\\'").replace('"', '\\"')
+
+
 def exec_query(dif_spark: SparkSession, jdbc_option: dict, query_str: str, lg: logging.Logger = None,
                raise_on_error: bool = False, args: Optional[dict] = None) -> Optional[DataFrame]:
     """
@@ -572,9 +584,8 @@ def create_target_table(dif_spark: SparkSession, df_tbl2sync: Row, df_src: DataF
         # Construct table columns DDL from source DataFrame
         src_columns = df_src.collect()
         tab_columns = ", ".join(
-            "`" + src_col.src_column_name + "`" + "    " + src_col.tgt_data_type + "    " + src_col.tgt_null_status + "    COMMENT '" + (
-                        src_col.src_column_comment or "").replace("'", "\\'").replace('"', '\\"') + "'" for src_col in
-            src_columns)
+            "`" + src_col.src_column_name + "`" + "    " + src_col.tgt_data_type + "    " + src_col.tgt_null_status + "    COMMENT '" +
+            escape_sql_string(src_col.src_column_comment) + "'" for src_col in src_columns)
 
         # Create target table
         table_name = f"{df_tbl2sync.target_catalog}.{df_tbl2sync.target_schema}.{df_tbl2sync.target_table}"
@@ -614,7 +625,7 @@ def add_target_table_comments(dif_spark: SparkSession, jdbc_options: dict, df_tb
         tbl_comment = comment[0] if comment else None
         # Set table comment if exists
         if tbl_comment:
-            tbl_comment_cleaned = tbl_comment.replace("'", "\\'").replace('"', '\\"')
+            tbl_comment_cleaned = escape_sql_string(tbl_comment)
             query_str = f"ALTER TABLE {target_table_name} SET TBLPROPERTIES('comment' = '{tbl_comment_cleaned}')"
             exec_query(dif_spark, {}, query_str, lg)
         return True
@@ -714,7 +725,7 @@ def add_additional_columns(dif_spark: SparkSession, df_tbl2sync: Row, column_typ
                 # Add the column; COMMENT only when a comment is configured (fix plan 5.7)
                 comment_clause = ""
                 if has_value(tgt_column_comment):
-                    comment_text = str(tgt_column_comment).replace("\\", "\\\\").replace('"', '\\"')
+                    comment_text = escape_sql_string(tgt_column_comment)
                     comment_clause = f' COMMENT "{comment_text}"'
                 query_str = f"""ALTER TABLE {target_table_name} ADD COLUMN {tgt_column} {tgt_column_type}{comment_clause};"""
                 exec_query(dif_spark, {}, query_str, lg)
@@ -2429,13 +2440,6 @@ def sync_sap_data_to_raw(dif_spark, catalog_name, source_type, source_system, da
             lg.error(f"Duplicate config rows: more than one row in {catalog_name}.{source_type}_source_table loads "
                      f"{', '.join(duplicate_targets)}. Fix the config; no tables were synced.")
             return False
-
-        # Validate other JSON fields
-        for field_name in ['special_character_substitution']:
-            json_data = getattr(df_tbl2sync, field_name, None)
-            if json_data and validate_source_system_table_data(json_data, lg) != "":
-                lg.error(f"Invalid JSON in field: {field_name}")
-                return False
 
         lg.info(f"Data sync started for SourceType: {source_type}, SourceSystem: {source_system}, Category: {data_sync_category}, Frequency: {data_sync_frequency}")
 
