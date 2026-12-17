@@ -95,7 +95,7 @@ Reviewed again on 2026-12-16. `check_and_create_target_table` calls `exec_query(
 
 Fix: pass `{}` (or `None`) at this call, as the other Databricks-side calls do. The two calls just above it, `add_target_table_comments` and `add_target_table_column_tags`, correctly keep `jdbc_options`, because they read the comments from HANA.
 
-**Status: code correction.**
+**Status: fixed and tested (2026-12-17, commit `2c656f2`, fix plan item 3.1).** `post_creation_sql` runs with `spark.sql`. Dev run `409911652154752`: creating `bi_test.db_jobctl.acdoca` ran its `add primary key` statement in Databricks, and the key columns match.
 
 ### 3.4 High: one failed table hides all later tables in the summary
 `extract_sync_log_segments` now returns as soon as it sees a "Sync started" line while the previous table's segment is still open. A failed table never logs "Sync completed", so the parser stops there and every table after it is missing from the printed metrics. Version 2 dropped only the failed table's segment.
@@ -164,7 +164,7 @@ When the source has no primary key, `order_by_clause` is empty (line 1250). HANA
 - `json.loads(df_tbl2sync.audit_columns)` in `load_data_from_source_system` (line 1350) fails for every table if `source_system.audit_columns` is NULL.
 - `createDataFrame` fails on `[]`, or when a key is null in every entry.
 
-**Status: open (QA 2026-12-16).**
+**Status: fixed and tested (2026-12-17, commit `2c656f2`, fix plan item 3.4).** `audit_columns` is validated once before any table is synced; NULL, `[]`, invalid JSON or a missing key fails the run with a clear error. `df_audit` is built with an explicit schema. Dev run `409911652154752`: the three invalid values each failed the run before any table started.
 
 ### 3.14 Low
 - The source row count (`select count(*)` on the full source table) runs on every sync, including incremental ones. This is cheap on HANA column tables, but it reads the whole table's row count each run.
