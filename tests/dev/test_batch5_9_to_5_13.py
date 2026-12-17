@@ -234,7 +234,11 @@ try:
     hist1 = [h["operation"] for h in spark.sql(f"DESCRIBE HISTORY {scratch}").orderBy("version").collect()]
     detail = spark.sql(f"DESCRIBE DETAIL {scratch}").first().asDict()
     existing_detail = spark.sql(f"DESCRIBE DETAIL {existing}").first().asDict()
-    props = detail.get("properties") or {}
+    # DESCRIBE DETAIL.properties leaves out the delta.feature.* entries; SHOW TBLPROPERTIES lists them
+    props = {r["key"]: r["value"] for r in spark.sql(f"SHOW TBLPROPERTIES {scratch}").collect()}
+    # information_schema.columns.column_default is empty for these columns; Delta keeps the default in the
+    # column metadata (CURRENT_DEFAULT), which SHOW CREATE TABLE also prints
+    defaults = {f.name: f.metadata.get("CURRENT_DEFAULT") for f in spark.table(scratch).schema.fields}
     cols_new, cols_old = columns_info(scratch), columns_info(existing)
     computed = json.loads(src_row.computed_column)[0]["tgt_column"]
     audit = [a["tgt_column"] for a in json.loads(src_row.audit_columns)]
@@ -268,7 +272,7 @@ try:
         "D_computed_column_not_null_and_correct": cols_new.get(computed, {}).get("is_nullable") == "NO" and computed_mismatch == 0,
         "D_computed_column_comment": cols_new.get(computed, {}).get("comment") == json.loads(src_row.computed_column)[0]["tgt_column_comment"],
         "D_audit_columns_not_null_with_default": all(cols_new.get(c, {}).get("is_nullable") == "NO" and
-                                                     cols_new.get(c, {}).get("column_default") == "current_timestamp()"
+                                                     (defaults.get(c) or "").lower() == "current_timestamp()"
                                                      for c in audit) and audit_nulls == 0,
         "D_primary_key_matches_existing_table": bool(pk_new) and pk_new == pk_old,
         "D_clustering_is_config_key": list(detail.get("clusteringColumns") or []) == [src_row.liquid_cluster_expression.strip()],
@@ -299,6 +303,9 @@ try:
             json.loads(h["operationParameters"].get("isFull", "false")) is False for h in optimize2),
     })
     details["D"] = {"scratch": scratch, "existing": existing, "history_run1": hist1, "history_run2": ops2,
+                    "audit_defaults": {c: defaults.get(c) for c in audit},
+                    "properties": {k: props.get(k) for k in ("delta.columnMapping.mode", "delta.enableDeletionVectors",
+                                                             "delta.feature.allowColumnDefaults")},
                     "rows": [rows1, rows2], "summary_run1": {k: sum1.get(k) for k in ("Sync Status", "Load Type", "Records Inserted", "Source Table Record Count", "Error")},
                     "columns": len(cols_new), "tags": len(tags_new), "primary_key": pk_new,
                     "clustering": detail.get("clusteringColumns"), "diff_vs_existing_table": diff_vs_existing,
