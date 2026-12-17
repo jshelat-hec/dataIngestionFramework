@@ -1,0 +1,56 @@
+{
+  "run_name": "dif_version3 batch 5 tests (5.9-5.13, I1 creation, I6 bkpf post_sync_sql)",
+  "timeout_seconds": 5400,
+  "tasks": [
+    {
+      "task_key": "batch5_9_13_scenarios",
+      "existing_cluster_id": "0608-022458-88rhs0bf",
+      "notebook_task": {
+        "notebook_path": "/Workspace/Users/jshelat@hilcorp.com/dif_version3/tests/test_batch5_9_to_5_13",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "catalog_name": "bi_test.db_jobctl",
+          "source_type": "saphana",
+          "source_system": "s4p",
+          "i1_source_table": "fagl_011zc"
+        }
+      },
+      "libraries": [
+        { "jar": "/Volumes/dev_data_ingestion_framework/config/object_repo/ngdbc.jar" }
+      ]
+    },
+    {
+      "task_key": "5_11_missing_widgets_expected_to_fail",
+      "depends_on": [ { "task_key": "batch5_9_13_scenarios" } ],
+      "run_if": "ALL_DONE",
+      "existing_cluster_id": "0608-022458-88rhs0bf",
+      "notebook_task": {
+        "notebook_path": "/Workspace/Users/jshelat@hilcorp.com/dif_version3/tests/run_v3_no_widgets",
+        "source": "WORKSPACE"
+      },
+      "libraries": [
+        { "jar": "/Volumes/dev_data_ingestion_framework/config/object_repo/ngdbc.jar" }
+      ]
+    },
+    {
+      "task_key": "I6_bkpf_post_sync_sql",
+      "depends_on": [ { "task_key": "5_11_missing_widgets_expected_to_fail" } ],
+      "run_if": "ALL_DONE",
+      "existing_cluster_id": "0608-022458-88rhs0bf",
+      "notebook_task": {
+        "notebook_path": "/Workspace/Users/jshelat@hilcorp.com/dif_version3/tests/test_i6_bkpf_post_sync",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "catalog_name": "bi_test.db_jobctl",
+          "source_type": "saphana",
+          "source_system": "s4p",
+          "table": "bkpf",
+          "detail_table": "bseg"
+        }
+      },
+      "libraries": [
+        { "jar": "/Volumes/dev_data_ingestion_framework/config/object_repo/ngdbc.jar" }
+      ]
+    }
+  ]
+}

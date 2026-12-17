@@ -16,6 +16,10 @@ Test environment: Dev workspace `hilcorp-ops-dev.cloud.databricks.com` (CLI prof
 | `batch2_runs.json` | — | Run spec: scratch tests, MISC twice, `pra_acc_doc_hdr` twice. Avoids `bseg` (383M rows) and `pra_acct_doc` (15.3B rows). |
 | `batch2_bseg_runs.json` | — | Run spec: scratch tests, then `bseg` (ACCT) twice. Large-table de-dup test (I4); about 20 minutes on the Dev cluster. |
 | `item4_1_runs.json` | — | Run spec for fix plan item 4.1: scratch tests (includes the `4_1_*` checks), then MISC twice. About 8 minutes. |
+| `test_batch5_9_to_5_13.py` | `dif_version3/tests/test_batch5_9_to_5_13` | Items 5.9 (helpers on real Spark), 5.10 (run parameters), 5.13 (duplicate config rows, MISC in memory) and I1 (a `wipeNload` table created from scratch as scratch table `zz_dif_i1_fagl_011zc`, compared with `fagl_011zc`, reloaded, dropped). **Loads data** into the scratch table only. |
+| `run_v3_no_widgets.py` | `dif_version3/tests/run_v3_no_widgets` | Item 5.11: runs the entry-point notebook with no widgets. The task is expected to **fail** with "Missing job parameters (widgets) ...". |
+| `test_i6_bkpf_post_sync.py` | `dif_version3/tests/test_i6_bkpf_post_sync` | I6 with the real `bkpf` `post_sync_sql`: syncs `bkpf` only, checks the post-sync log lines and the `DELETE` on `bseg`. **Loads data** into `bkpf` and **deletes** `bseg` rows without a header; prints the `RESTORE` statement for `bseg`. |
+| `batch5_9_13_runs.json` | — | Run spec: the three notebooks above, in that order (each runs even if the one before failed). |
 
 ## Usage
 
