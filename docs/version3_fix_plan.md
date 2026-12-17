@@ -200,6 +200,7 @@ Each test runs version 3 against the scratch config from S3. For load tests, com
 | 2026-12-16 | S6 | `bkpf` liquid cluster value corrected from `_ATUO_` to `_AUTO_` in Dev config. | Owner (verified by Kiro) |
 | 2026-12-16 | S5 | Dev test harness added (`tests/dev/`); baseline version3 deployed to `dif_version3`; read-only smoke run passed. | Kiro |
 | 2026-12-16 | S5 | Cross-check: exported `dif_version3` code from Dev; `dataIngestionFramework.py` and `sap2databricks_raw_layer_main` match baseline `782f821` line for line. | Kiro |
+| 2026-12-16 | — | Added always-included steering file `.kiro/steering/session-continuity.md`: one session only, check git and this change log before attributing work, log every side-effecting action here in the same turn. | Kiro |
 | 2026-12-16 | Batch 1 | Code (items 1.1–1.6), unit tests and Dev tests committed in `98da7b8`; Dev run `181520969089645`. | Kiro (earlier session) |
 | 2026-12-16 | Batch 1 | Verified: deployed Dev code matches `98da7b8`; 15 unit tests pass (13 fail on baseline); Dev run results checked; status columns updated. | Kiro |
 | 2026-12-16 | D3–D7 | Decisions recorded (D3, D4, D6, D7 accepted; D5 skipped). Production `partition_expression` count read (0). `CLUSTER BY AUTO` syntax checked on a scratch table. | Owner / Kiro |
