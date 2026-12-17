@@ -45,7 +45,8 @@ $notebooks = @(
     @{ Local = "$repoRoot\tests\dev\test_batch5.py";                 Remote = "$WorkspaceRoot/tests/test_batch5" },
     @{ Local = "$repoRoot\tests\dev\test_batch5_9_to_5_13.py";       Remote = "$WorkspaceRoot/tests/test_batch5_9_to_5_13" },
     @{ Local = "$repoRoot\tests\dev\test_i6_bkpf_post_sync.py";      Remote = "$WorkspaceRoot/tests/test_i6_bkpf_post_sync" },
-    @{ Local = "$repoRoot\tests\dev\run_v3_no_widgets.py";           Remote = "$WorkspaceRoot/tests/run_v3_no_widgets" }
+    @{ Local = "$repoRoot\tests\dev\run_v3_no_widgets.py";           Remote = "$WorkspaceRoot/tests/run_v3_no_widgets" },
+    @{ Local = "$repoRoot\tests\dev\test_metadata_query_acdoca.py";  Remote = "$WorkspaceRoot/tests/test_metadata_query_acdoca" }
 )
 foreach ($nb in $notebooks) {
     Invoke-Dbx @("workspace", "import", $nb.Remote, "--file", $nb.Local, "--format", "SOURCE", "--language", "PYTHON", "--overwrite")
