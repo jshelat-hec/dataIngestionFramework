@@ -1521,6 +1521,42 @@ def run_post_sync_sql(dif_spark: SparkSession, df_tbl2sync: Row, lg: logging.Log
         return False
 
 
+def build_read_order_by(df_column_map: DataFrame, target_table_name: str, lg: logging.Logger = None) -> str:
+    """
+    ORDER BY clause for the paged (LIMIT/OFFSET) source read, so pages do not overlap or skip rows (fix plan 2.4).
+    Uses the source primary key. When the source has none (for example SAPHANADB.ACDOCA, whose key exists only
+    in the target, added by post_creation_sql), uses the target primary key, provided every key column is a plain
+    source column (not a computed column). Otherwise returns "" and logs a warning: the read then has no ORDER BY.
+    Args:
+        df_column_map (DataFrame): DataFrame containing column mapping information
+        target_table_name (str): fully qualified target table name, for the log messages
+        lg (logging.Logger): logging handle
+    Returns:
+        str: e.g. 'order by src."RCLNT", src."RLDNR"', or "" when no usable key exists
+    """
+    src_pk = get_src_pkey_columns_as_list(df_column_map, "src", "asc", '"', "No")
+    if src_pk:
+        return f"order by {src_pk}"
+
+    tgt_pk_rows = df_column_map.filter(func.col("tgt_pk_column_name").isNotNull()) \
+        .orderBy(func.col("tgt_pk_column_position")).collect()
+    if not tgt_pk_rows:
+        log_message(lg, "warning", f"No primary key in the source or in {target_table_name}: the source is read "
+                                   f"without ORDER BY, so LIMIT/OFFSET pages can overlap or skip rows.")
+        return ""
+    not_source = [r["tgt_pk_column_name"] for r in tgt_pk_rows
+                  if r["src_column_name"] is None or r["src_column_expression"] is not None]
+    if not_source:
+        log_message(lg, "warning", f"No primary key in the source, and primary key column(s) {', '.join(not_source)} "
+                                   f"of {target_table_name} are not source columns: the source is read without "
+                                   f"ORDER BY, so LIMIT/OFFSET pages can overlap or skip rows.")
+        return ""
+    columns = ", ".join(f'src."{r["src_column_name"]}"' for r in tgt_pk_rows)
+    log_message(lg, "info", f"No primary key in the source: the read of {target_table_name} is ordered by its "
+                            f"primary key ({', '.join(r['tgt_pk_column_name'] for r in tgt_pk_rows)}).")
+    return f"order by {columns}"
+
+
 def sync_table_data(dif_spark: SparkSession, jdbc_options: dict, df_tbl2sync: Row, df_column_map: DataFrame, sync_rec: dict, lg: logging.Logger = None) -> bool:
     """
     Read and write data from a source table to a target table
@@ -1548,8 +1584,7 @@ def sync_table_data(dif_spark: SparkSession, jdbc_options: dict, df_tbl2sync: Ro
         where_clause = build_where_clause_for_sync(df_tbl2sync, sync_rec, lg)
         sync_rec['filter_expression'] = where_clause
 
-        pk_key_columns = get_src_pkey_columns_as_list(df_column_map, "src", "asc", '"', "No")
-        order_by_clause = f"order by {pk_key_columns}" if len(pk_key_columns) != 0 else ""
+        order_by_clause = build_read_order_by(df_column_map, target_table_name, lg)
 
         ## override load_type if specified; only 'wipeNload' is supported (fix plan 5.5)
         if df_tbl2sync.load_type == 'wipeNload':
