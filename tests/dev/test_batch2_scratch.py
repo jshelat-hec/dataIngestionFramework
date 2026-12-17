@@ -113,8 +113,13 @@ checks["I8_columns_applied"] = dif.sync_liquid_cluster(spark, tbl("zz_dif_cluste
     and state() == (False, ["MANDT", "/PRA/DOC_NO"])
 ops = cluster_ops()
 dif.sync_liquid_cluster(spark, tbl("zz_dif_cluster_test", liquid_cluster_expression="mandt, /PRA/DOC_NO"), None, lg)
+checks["I8_second_run_no_change"] = cluster_ops() == ops and state() == (False, ["MANDT", "/PRA/DOC_NO"])
+# D6 (owner, 2026-12-16): no expression switches the table to automatic clustering, once
+checks["D6_null_switches_to_auto"] = dif.sync_liquid_cluster(spark, tbl("zz_dif_cluster_test", liquid_cluster_expression=None), None, lg) \
+    and state()[0] is True
+ops = cluster_ops()
 dif.sync_liquid_cluster(spark, tbl("zz_dif_cluster_test", liquid_cluster_expression=None), None, lg)
-checks["I8_second_run_and_null_no_change"] = cluster_ops() == ops and state() == (False, ["MANDT", "/PRA/DOC_NO"])
+checks["D6_null_second_run_no_change"] = cluster_ops() == ops
 checks["typo_returns_false"] = dif.sync_liquid_cluster(spark, tbl("zz_dif_cluster_test", liquid_cluster_expression="_ATUO_"), None, lg) is False
 
 # 4.3: housekeeping runs and logs its timings
