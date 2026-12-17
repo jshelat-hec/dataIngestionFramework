@@ -14,6 +14,7 @@ Test environment: Dev workspace `hilcorp-ops-dev.cloud.databricks.com` (CLI prof
 | `test_batch2_scratch.py` | `dif_version3/tests/test_batch2_scratch` | De-dup, clustering and housekeeping on scratch tables `zz_dif_dedup_test` and `zz_dif_cluster_test` (created and dropped). No HANA access. |
 | `test_batch2_sync_runs.py` | `dif_version3/tests/test_batch2_sync_runs` | Real loads for one category, optionally limited to some tables (widget `tables`), repeated `runs` times; checks housekeeping order, clustering, duplicate keys. **Loads data.** |
 | `batch2_runs.json` | — | Run spec: scratch tests, MISC twice, `pra_acc_doc_hdr` twice. Avoids `bseg` (383M rows) and `pra_acct_doc` (15.3B rows). |
+| `batch2_bseg_runs.json` | — | Run spec: scratch tests, then `bseg` (ACCT) twice. Large-table de-dup test (I4); about 20 minutes on the Dev cluster. |
 
 ## Usage
 

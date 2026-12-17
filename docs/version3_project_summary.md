@@ -80,13 +80,13 @@ Fix: order by `zdtim_created_utc DESC` only, or put `DESC` on each column.
 ### 3.2 High: `_AUTO_` liquid clustering never applies
 `sync_liquid_cluster` wraps every name in backticks before it compares, so `_AUTO_` becomes `` `_AUTO_` `` and the `== "_AUTO_"` test is never true. The code then runs `ALTER TABLE ... CLUSTER BY (`_AUTO_`)`, which fails because there is no such column. The error is logged and ignored. In production, the tables configured with `_AUTO_` (69 tables use `liquid_cluster_expression`) would not get automatic clustering under version 3.
 
-Separately, a table with no `liquid_cluster_expression` now gets `CLUSTER BY NONE` followed by `CLUSTER BY AUTO` on every run. Version 2 left such tables unclustered. **[TBD: is automatic clustering intended for all tables without an expression?]**
+Separately, a table with no `liquid_cluster_expression` now gets `CLUSTER BY NONE` followed by `CLUSTER BY AUTO` on every run. Version 2 left such tables unclustered. Owner decision (2026-12-16, D6): tables with no expression use automatic clustering, the same as `_AUTO_`. Version 3 sets `CLUSTER BY AUTO` once, without `CLUSTER BY NONE` first, and makes no change on later runs. Automatic clustering relies on predictive optimization to choose the keys; it is enabled (inherited from the `hilcorp` metastore) for `bi_test` and `prod_raw.sap`.
 
 Syntax: the owner noted that `CLUSTER BY (AUTO)` is the correct syntax. The Databricks documentation gives `CLUSTER BY AUTO` without parentheses ([Use automatic liquid clustering](https://docs.databricks.com/aws/en/tables/automatic-liquid-clustering)). In the grammar `CLUSTER BY { ( column_name [, ...] ) | AUTO | NONE }`, a value in parentheses is a column list, so `CLUSTER BY (AUTO)` would most likely be read as clustering on a column named `AUTO`. Version 2 and the first branch of `sync_liquid_cluster` already generate `CLUSTER BY AUTO`. The defect is only that `_AUTO_` never reaches that branch. **[TBD: confirm the syntax, for example on a scratch table]**
 
 Config: in Dev, `bkpf` had `liquid_cluster_expression = '_ATUO_'`, a typo for `_AUTO_`. Version 3 treated it as a column name, so `CLUSTER BY` failed, and `vacuum_and_optimize` ran `OPTIMIZE FULL` on every sync. The owner corrected the Dev row on 2026-12-16. The code still does not validate the value, so a similar typo would fail the same way. **[TBD: check production rows for similar typos]** Production read 2026-12-16: 82 rows use `_AUTO_` and 2 use explicit columns (`pra_acct_doc`, `ztuom_wc_group`); no other values.
 
-**Status: fixed and tested (2026-12-16, commits `12ab5a1` and `1bf8feb`, fix plan item 3.2, decision D6).** `CLUSTER BY AUTO` is confirmed on a scratch table and is used for `_AUTO_` (any case). The clustering is changed only when it differs from the config, and tables with no expression are left as they are. Validating values such as `_ATUO_` is fix plan item 3.5 (open).
+**Status: fixed and tested (2026-12-16, commits `12ab5a1` and `1bf8feb`, fix plan item 3.2, decision D6).** `CLUSTER BY AUTO` is confirmed on a scratch table and is used for `_AUTO_` (any case). The clustering is changed only when it differs from the config. Tables with no expression are switched to `CLUSTER BY AUTO` (commit `0fd7a7a`, decision D6 confirmed by the owner; Dev scratch test, run `517893741006329`). Validating values such as `_ATUO_` is fix plan item 3.5 (open).
 
 ### 3.3 High: `post_creation_sql` runs against HANA
 `exec_query` decides where a query runs from its `jdbc_option` argument. A non-empty dict sends the query to HANA over JDBC. `None` or `{}` runs it with `spark.sql` in Databricks.
@@ -144,12 +144,16 @@ The `DELETE` in `dedup_target_table` (line 1598) matches on primary key plus aud
 ### 3.10 Medium: `OPTIMIZE ... FULL` runs on every sync
 `vacuum_and_optimize` (line 1513) runs `OPTIMIZE ... FULL` on every run for tables with explicit cluster keys. FULL forces a recluster of all records ([Databricks docs](https://docs.databricks.com/gcp/en/tables/operations/optimize)), which is expensive for IntraDaily runs. Version 2 has the same code.
 
+Recommendation (2026-12-16, fix plan item 4.1): run `OPTIMIZE ... FULL` only in the sync where `sync_liquid_cluster` changed the cluster keys, and plain `OPTIMIZE` otherwise. Plain `OPTIMIZE` on a liquid-clustered table clusters only data that is not yet clustered, so FULL is needed only when existing data was laid out by different keys. Predictive optimization is enabled for `bi_test` and `prod_raw.sap`, so Databricks also runs `OPTIMIZE` and `VACUUM` on these managed tables on its own; the per-sync housekeeping could later become optional. In production only `pra_acct_doc` and `ztuom_wc_group` have explicit keys, so today the cost falls mainly on `pra_acct_doc` (15.3 billion rows in Dev).
+
 **Status: open (QA 2026-12-16).**
 
 ### 3.11 Medium: de-duplication scans the whole table every run
 `ROW_NUMBER()` in `dedup_target_table` runs over every row of the target table, not only the keys loaded in this run. This is costly on large SAP tables.
 
-**Status: fixed (2026-12-16, commit `12ab5a1`, fix plan item 2.1, decision D3).** Only keys with a row inserted in this run are checked. This is tested on a scratch table and on `pra_acc_doc_hdr` (5.8M rows), but not yet on `bseg` or `pra_acct_doc`.
+**Status: fixed (2026-12-16, commit `12ab5a1`, fix plan item 2.1, decision D3).** Only keys with a row inserted in this run are checked. Tested on a scratch table, on `pra_acc_doc_hdr` (5.8M rows) and on `bseg` (387M rows, Dev run `517893741006329`, two syncs): de-dup took 0.61 and 0.45 minutes and deleted 85 and 1,485,333 older copies; afterwards the whole table had 387,387,998 rows and as many distinct keys. Not run on `pra_acct_doc` (15.3B rows).
+
+Observed on `bseg`: the second sync re-read 1,485,438 rows, and all but 105 were older copies that de-dup then deleted. `bseg` filters on the BKPF date columns `CPUDT` and `AEDAT` (`YYYYMMDD`), and the 1-minute `timestamp_adjustment_minutes` moves a date-only timestamp back to the previous day. Each sync therefore re-reads everything changed since yesterday. This is correct but costly; the adjustment could be skipped for date-only timestamps. **[TBD: owner decision]**
 
 ### 3.12 Medium: `LIMIT/OFFSET` paging without `ORDER BY`
 When the source has no primary key, `order_by_clause` is empty (line 1250). HANA does not guarantee page order, so rows can be read twice or skipped. Without a key, de-duplication cannot repair this. Even with a key, rows deleted at the source during the read shift the pages and a row can be skipped.
