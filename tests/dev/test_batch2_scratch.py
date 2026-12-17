@@ -1,5 +1,6 @@
 # Databricks notebook source
-# Integration tests for fix-plan items 2.1 (de-dup, D3), 3.2 (liquid clustering, D6) and 4.3 (housekeeping, D7)
+# Integration tests for fix-plan items 2.1 (de-dup, D3), 3.2 (liquid clustering, D6), 4.1 (OPTIMIZE FULL only
+# when the cluster keys change) and 4.3 (housekeeping, D7)
 # on scratch tables with known data. Creates and drops bi_test.db_jobctl.zz_dif_dedup_test and
 # bi_test.db_jobctl.zz_dif_cluster_test. Does not touch the configured target tables. No HANA access needed.
 
@@ -109,11 +110,33 @@ ops = cluster_ops()
 dif.sync_liquid_cluster(spark, tbl("zz_dif_cluster_test", liquid_cluster_expression="_auto_"), None, lg)
 checks["I7_auto_second_run_no_change"] = cluster_ops() == ops
 
-checks["I8_columns_applied"] = dif.sync_liquid_cluster(spark, tbl("zz_dif_cluster_test", liquid_cluster_expression="MANDT, `/PRA/DOC_NO`"), None, lg) \
+rec_first = {"cluster_keys_changed": False}
+checks["I8_columns_applied"] = dif.sync_liquid_cluster(spark, tbl("zz_dif_cluster_test", liquid_cluster_expression="MANDT, `/PRA/DOC_NO`"), None, lg, rec_first) \
     and state() == (False, ["MANDT", "/PRA/DOC_NO"])
 ops = cluster_ops()
-dif.sync_liquid_cluster(spark, tbl("zz_dif_cluster_test", liquid_cluster_expression="mandt, /PRA/DOC_NO"), None, lg)
+rec_second = {"cluster_keys_changed": False}
+dif.sync_liquid_cluster(spark, tbl("zz_dif_cluster_test", liquid_cluster_expression="mandt, /PRA/DOC_NO"), None, lg, rec_second)
 checks["I8_second_run_no_change"] = cluster_ops() == ops and state() == (False, ["MANDT", "/PRA/DOC_NO"])
+
+# 4.1: OPTIMIZE FULL only in the sync that changed the keys; plain OPTIMIZE on the next sync
+checks["4_1_flag_set_when_keys_changed"] = rec_first["cluster_keys_changed"] is True
+checks["4_1_flag_not_set_when_unchanged"] = rec_second["cluster_keys_changed"] is False
+
+def full_messages():
+    return sum(1 for _, m in handler.records if "running OPTIMIZE FULL" in m and "zz_dif_cluster_test" in m)
+
+def optimize_ops():
+    return spark.sql(f"DESCRIBE HISTORY {cluster_table}").filter("operation = 'OPTIMIZE'") \
+        .orderBy("version", ascending=False).select("operationParameters").collect()
+
+checks["4_1_full_run_ok"] = dif.vacuum_and_optimize(spark, tbl("zz_dif_cluster_test", liquid_cluster_expression="MANDT, /PRA/DOC_NO"), lg, rec_first) is True
+checks["4_1_full_logged"] = full_messages() == 1
+opt_after_full = optimize_ops()
+checks["4_1_plain_run_ok"] = dif.vacuum_and_optimize(spark, tbl("zz_dif_cluster_test", liquid_cluster_expression="MANDT, /PRA/DOC_NO"), lg, rec_second) is True
+checks["4_1_plain_not_full"] = full_messages() == 1
+opt_after_plain = optimize_ops()
+optimize_history = {"after_full": [r.operationParameters for r in opt_after_full[:1]],
+                    "after_plain": [r.operationParameters for r in opt_after_plain[:1]]}
 # D6 (owner, 2026-12-16): no expression switches the table to automatic clustering, once
 checks["D6_null_switches_to_auto"] = dif.sync_liquid_cluster(spark, tbl("zz_dif_cluster_test", liquid_cluster_expression=None), None, lg) \
     and state()[0] is True
@@ -131,6 +154,7 @@ spark.sql(f"DROP TABLE IF EXISTS {cluster_table}")
 # COMMAND ----------
 
 result = {"passed": all(checks.values()), "checks": checks, "remaining_after_dedup": remaining, "remaining_whole_table": remaining2,
+          "optimize_history": optimize_history,
           "log": [m for m in handler.records if m[0] in ("WARNING", "ERROR")][:20]}
 print(json.dumps(result, indent=2, default=str))
 if not result["passed"]:

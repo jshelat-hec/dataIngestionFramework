@@ -241,13 +241,74 @@ def test_2_1_view_name_is_a_valid_identifier(monkeypatch):
 
 # ---------------------------------------------------------------- 4.3 / D7: housekeeping
 
-def test_4_3_vacuum_and_optimize_runs_full_only_for_explicit_columns():
+def _optimizes(spark):
+    return [q for q in spark.queries if q.upper().startswith("OPTIMIZE")]
+
+
+@pytest.mark.parametrize("expression", ["MANDT", "_auto_", None])
+def test_4_1_plain_optimize_when_keys_unchanged(expression):
+    # 4.1: explicit keys no longer mean FULL on every sync
+    spark = _FakeSpark({"select 1": [_Row(x=1)]})
+    sync_rec = {"cluster_keys_changed": False}
+    assert dif.vacuum_and_optimize(spark, _tbl(liquid_cluster_expression=expression), None, sync_rec) is True
+    assert _optimizes(spark) == ["OPTIMIZE c.s.t1"]
+    assert "VACUUM c.s.t1 RETAIN 24 HOURS" in spark.queries
+
+
+def test_4_1_full_optimize_when_keys_changed_in_this_sync(caplog):
+    spark = _FakeSpark({"select 1": [_Row(x=1)]})
+    lg = logging.getLogger("t41full")
+    with caplog.at_level(logging.INFO, logger="t41full"):
+        assert dif.vacuum_and_optimize(spark, _tbl(liquid_cluster_expression="MANDT"), lg,
+                                       {"cluster_keys_changed": True}) is True
+    assert _optimizes(spark) == ["OPTIMIZE c.s.t1 FULL"]
+    assert "running OPTIMIZE FULL" in caplog.text
+    assert "OPTIMIZE for c.s.t1 completed: optimize_time_in_minutes" in caplog.text   # log parser pattern unchanged
+
+
+def test_4_1_no_sync_rec_means_plain_optimize():
     spark = _FakeSpark({"select 1": [_Row(x=1)]})
     assert dif.vacuum_and_optimize(spark, _tbl(liquid_cluster_expression="MANDT"), None) is True
-    assert "OPTIMIZE c.s.t1 FULL" in spark.queries
-    spark = _FakeSpark({"select 1": [_Row(x=1)]})
-    assert dif.vacuum_and_optimize(spark, _tbl(liquid_cluster_expression="_auto_"), None) is True
-    assert "OPTIMIZE c.s.t1" in spark.queries and "VACUUM c.s.t1 RETAIN 24 HOURS" in spark.queries
+    assert _optimizes(spark) == ["OPTIMIZE c.s.t1"]
+
+
+def test_4_1_init_sync_rec_starts_unchanged():
+    tbl = SimpleNamespace(source_system="s4p", source_schema="S", source_table="T", target_catalog="c",
+                          target_schema="s", target_table="t1")
+    assert dif.init_sync_rec(tbl)["cluster_keys_changed"] is False
+
+
+def test_4_1_column_change_sets_flag():
+    spark = _FakeSpark(_detail(False, ["MANDT"]))
+    sync_rec = {"cluster_keys_changed": False}
+    assert dif.sync_liquid_cluster(spark, _tbl(liquid_cluster_expression="MANDT, STSMA"), None, None, sync_rec) is True
+    assert sync_rec["cluster_keys_changed"] is True
+
+
+def test_4_1_auto_to_columns_sets_flag():
+    spark = _FakeSpark(_detail(True, []))
+    sync_rec = {"cluster_keys_changed": False}
+    assert dif.sync_liquid_cluster(spark, _tbl(liquid_cluster_expression="MANDT"), None, None, sync_rec) is True
+    assert sync_rec["cluster_keys_changed"] is True
+
+
+@pytest.mark.parametrize("detail, expression", [
+    (_detail(False, ["MANDT", "STSMA"]), "mandt, stsma"),    # keys already match: no ALTER
+    (_detail(False, ["MANDT"]), "_AUTO_"),                   # switch to AUTO: plain OPTIMIZE is enough
+    (_detail(False, []), None),                              # D6 no expression: AUTO
+])
+def test_4_1_flag_not_set_without_column_change(detail, expression):
+    spark = _FakeSpark(detail)
+    sync_rec = {"cluster_keys_changed": False}
+    assert dif.sync_liquid_cluster(spark, _tbl(liquid_cluster_expression=expression), None, None, sync_rec) is True
+    assert sync_rec["cluster_keys_changed"] is False
+
+
+def test_4_1_failed_alter_does_not_set_flag():
+    spark = _FakeSpark({**_detail(False, ["MANDT"]), "ALTER TABLE": ValueError("DELTA_COLUMN_NOT_FOUND_IN_SCHEMA")})
+    sync_rec = {"cluster_keys_changed": False}
+    assert dif.sync_liquid_cluster(spark, _tbl(liquid_cluster_expression="NOPE"), None, None, sync_rec) is False
+    assert sync_rec["cluster_keys_changed"] is False
 
 
 def test_4_3_housekeeping_failure_is_a_warning(caplog):
@@ -261,8 +322,15 @@ def test_4_3_housekeeping_failure_is_a_warning(caplog):
     assert "VACUUM for c.s.t1 completed" in caplog.text          # VACUUM still runs
 
 
-def _run(monkeypatch, tmp_path, tables, failing=(), housekeeping_ok=True):
-    events = []
+class _Events(list):
+    """Event list that also keeps the sync_rec each housekeeping call received."""
+    def __init__(self):
+        super().__init__()
+        self.sync_recs = []
+
+
+def _run(monkeypatch, tmp_path, tables, failing=(), housekeeping_ok=True, keys_changed=()):
+    events = _Events()
     real_setup = dif.setup_logging
     monkeypatch.setattr(dif, "get_source_system_option", lambda scope: {"url": "x"})
     monkeypatch.setattr(dif, "source_system_init", lambda *a: tables)
@@ -273,10 +341,13 @@ def _run(monkeypatch, tmp_path, tables, failing=(), housekeeping_ok=True):
 
     def fake_load(spark, jdbc, tbl, sync_rec, lg):
         events.append(("load", tbl.target_table))
+        if tbl.target_table in keys_changed:
+            sync_rec["cluster_keys_changed"] = True      # as sync_liquid_cluster does inside the load
         return tbl.target_table not in failing
 
-    def fake_housekeeping(spark, tbl, lg):
+    def fake_housekeeping(spark, tbl, lg, sync_rec=None):
         events.append(("housekeeping", tbl.target_table))
+        events.sync_recs.append(sync_rec)
         return housekeeping_ok
     monkeypatch.setattr(dif, "load_data_from_source_system", fake_load)
     monkeypatch.setattr(dif, "vacuum_and_optimize", fake_housekeeping)
@@ -301,3 +372,11 @@ def test_4_3_housekeeping_failure_does_not_fail_table(monkeypatch, tmp_path):
     log = (tmp_path / "run.log").read_text(encoding="utf-8")
     assert "Housekeeping (OPTIMIZE/VACUUM) did not complete for table: c.s.t1" in log
     assert log.index("Housekeeping (OPTIMIZE/VACUUM)") < log.index("Sync completed for table: c.s.t1")
+
+
+def test_4_1_housekeeping_receives_each_tables_own_sync_rec(monkeypatch, tmp_path):
+    # The flag set during t1's load reaches t1's housekeeping only; t2 starts from a fresh sync_rec.
+    events = _run(monkeypatch, tmp_path, _tables("t1", "t2"), keys_changed={"t1"})
+    assert dif.sync_sap_data_to_raw(None, "c.s", "saphana", "s4p", "MISC", "IntraDaily") is True
+    assert [r["target_object_name"] for r in events.sync_recs] == ["c.s.t1", "c.s.t2"]
+    assert [r["cluster_keys_changed"] for r in events.sync_recs] == [True, False]

@@ -42,7 +42,8 @@ def init_sync_rec(df_tbl2sync: Row) -> dict:
             "sync_time_in_minutes": None,
             "load_start_utc_micros": None,  # Spark current_timestamp() before the first write; de-dup checks keys loaded after it
             "dedup_rows_deleted": 0,
-            "dedup_tied_keys": 0            # keys whose newest copies share the same timestamp; kept, not deleted
+            "dedup_tied_keys": 0,           # keys whose newest copies share the same timestamp; kept, not deleted
+            "cluster_keys_changed": False   # set by sync_liquid_cluster; housekeeping runs OPTIMIZE FULL only then (fix plan 4.1)
         }
         return sync_rec
     except AttributeError as err_text:
@@ -1051,7 +1052,8 @@ def parse_liquid_cluster_expression(liquid_cluster_expression: Optional[str]) ->
     return "columns", [c.strip().strip("`").strip() for c in value.split(",") if c.strip().strip("`").strip()]
 
 
-def sync_liquid_cluster(dif_spark: SparkSession, df_tbl2sync: Row, df_column_map: Optional[DataFrame] = None, lg: Optional[logging.Logger] = None,) -> bool:
+def sync_liquid_cluster(dif_spark: SparkSession, df_tbl2sync: Row, df_column_map: Optional[DataFrame] = None, lg: Optional[logging.Logger] = None,
+                        sync_rec: Optional[dict] = None) -> bool:
     """
     Make the table's liquid clustering match liquid_cluster_expression. Changes the table only when
     the current clustering differs from the config.
@@ -1060,12 +1062,15 @@ def sync_liquid_cluster(dif_spark: SparkSession, df_tbl2sync: Row, df_column_map
       1. NULL, empty or '_AUTO_' (any case): ALTER TABLE ... CLUSTER BY AUTO, unless automatic clustering
          is already on (fix plan D6: tables without an expression use automatic clustering).
       2. A column list: ALTER TABLE ... CLUSTER BY (`col1`, `col2`, ...), unless the table is already
-         clustered by those columns in that order (names compared case-insensitively).
+         clustered by those columns in that order (names compared case-insensitively). When this ALTER
+         succeeds, sync_rec["cluster_keys_changed"] is set to True, so housekeeping runs OPTIMIZE FULL
+         in this sync only (fix plan 4.1).
     Args:
         dif_spark (SparkSession): Active Spark session
         df_tbl2sync (Row): Row containing table synchronization metadata
         df_column_map (DataFrame): not used; kept for call compatibility
         lg (logging.Logger): logging handle
+        sync_rec (dict): optional; receives "cluster_keys_changed"
     Returns:
         bool: True if the clustering matches the config (changed or not), False on error.
     """
@@ -1095,6 +1100,8 @@ def sync_liquid_cluster(dif_spark: SparkSession, df_tbl2sync: Row, df_column_map
         if exec_query(dif_spark, {}, query_str, lg) is None:
             return False
         log_message(lg, "info", f"Liquid clustering for {table_name} changed: {query_str}")
+        if mode == "columns" and sync_rec is not None:
+            sync_rec["cluster_keys_changed"] = True
         return True
 
     except Exception as err_text:
@@ -1474,7 +1481,7 @@ def load_data_from_source_system(dif_spark: SparkSession, jdbc_options: dict, df
                 return False
 
         step = "sync liquid cluster"
-        sync_liquid_cluster(dif_spark, df_tbl2sync, df_column_map, lg)
+        sync_liquid_cluster(dif_spark, df_tbl2sync, df_column_map, lg, sync_rec)
 
         step = "dedup target table"
         if not dedup_target_table(dif_spark, df_tbl2sync, df_column_map, lg, sync_rec):
@@ -1592,19 +1599,23 @@ def validate_source_system_table_data(json_str: str, lg: logging.Logger = None):
         return err_text
 
 
-def vacuum_and_optimize(dif_spark, df_tbl2sync: Row, lg: logging.Logger = None) -> bool:
+def vacuum_and_optimize(dif_spark, df_tbl2sync: Row, lg: logging.Logger = None, sync_rec: Optional[dict] = None) -> bool:
     """
     Executes housekeeping tasks (OPTIMIZE and VACUUM) on the specified table.
+    OPTIMIZE FULL reclusters every record, so it runs only in the sync where sync_liquid_cluster changed
+    the cluster keys (sync_rec["cluster_keys_changed"]). Otherwise plain OPTIMIZE runs, which clusters only
+    data that is not yet clustered (fix plan 4.1).
     Args:
         dif_spark (SparkSession): Active Spark session
         df_tbl2sync (Row): Row containing table synchronization metadata
         lg (logging.Logger): Logger for logging task status and errors
+        sync_rec (dict): optional; "cluster_keys_changed" selects OPTIMIZE FULL
     Returns:
         bool: True if tasks completed successfully, False otherwise
     """
     target_table_name = f"{df_tbl2sync.target_catalog}.{df_tbl2sync.target_schema}.{df_tbl2sync.target_table}"
     function_name = inspect.currentframe().f_code.co_name
-    cluster_mode, _ = parse_liquid_cluster_expression(df_tbl2sync.liquid_cluster_expression)
+    keys_changed = bool(sync_rec and sync_rec.get("cluster_keys_changed"))
     all_ok = True
 
     def run_step(label: str, query: str, metric: str) -> bool:
@@ -1625,7 +1636,9 @@ def vacuum_and_optimize(dif_spark, df_tbl2sync: Row, lg: logging.Logger = None) 
     if target_object_exists(dif_spark, query_str, lg) != 1:
         return True
 
-    full = " FULL" if cluster_mode == "columns" else ""
+    full = " FULL" if keys_changed else ""
+    if keys_changed:
+        log_message(lg, "info", f"Cluster keys of {target_table_name} changed in this sync: running OPTIMIZE FULL")
     all_ok &= run_step("OPTIMIZE", f"OPTIMIZE {target_table_name}{full}", "optimize_time_in_minutes")
     all_ok &= run_step("VACUUM", f"VACUUM {target_table_name} RETAIN 24 HOURS", "vacuum_time_in_minutes")
     return all_ok
@@ -2127,7 +2140,7 @@ def sync_sap_data_to_raw(dif_spark, catalog_name, source_type, source_system, da
                 # Housekeeping after the load, de-dup and post-sync SQL, only when they succeeded (fix plan D7).
                 # A failure is a warning, not a table failure. It runs before "Sync completed" so its timings
                 # stay in the table's log segment.
-                if not vacuum_and_optimize(dif_spark, df_tbl2sync, lg):
+                if not vacuum_and_optimize(dif_spark, df_tbl2sync, lg, sync_rec):
                     lg.warning(f"Housekeeping (OPTIMIZE/VACUUM) did not complete for table: {table_identifier}")
                 lg.info(f"Sync completed for table: {table_identifier}")
 
