@@ -75,7 +75,7 @@ The Sync Summary has more fields: source and target table names, all four timest
 
 Fix: order by `zdtim_created_utc DESC` only, or put `DESC` on each column.
 
-**Status: code correction (owner, 2026-12-16).**
+**Status: fixed and tested (2026-12-16, commit `12ab5a1`, fix plan item 2.1, decision D3).** `dedup_target_table` was rewritten: it keeps the newest copy per key by `zdtim_created_utc` and deletes only older copies.
 
 ### 3.2 High: `_AUTO_` liquid clustering never applies
 `sync_liquid_cluster` wraps every name in backticks before it compares, so `_AUTO_` becomes `` `_AUTO_` `` and the `== "_AUTO_"` test is never true. The code then runs `ALTER TABLE ... CLUSTER BY (`_AUTO_`)`, which fails because there is no such column. The error is logged and ignored. In production, the tables configured with `_AUTO_` (69 tables use `liquid_cluster_expression`) would not get automatic clustering under version 3.
@@ -84,9 +84,9 @@ Separately, a table with no `liquid_cluster_expression` now gets `CLUSTER BY NON
 
 Syntax: the owner noted that `CLUSTER BY (AUTO)` is the correct syntax. The Databricks documentation gives `CLUSTER BY AUTO` without parentheses ([Use automatic liquid clustering](https://docs.databricks.com/aws/en/tables/automatic-liquid-clustering)). In the grammar `CLUSTER BY { ( column_name [, ...] ) | AUTO | NONE }`, a value in parentheses is a column list, so `CLUSTER BY (AUTO)` would most likely be read as clustering on a column named `AUTO`. Version 2 and the first branch of `sync_liquid_cluster` already generate `CLUSTER BY AUTO`. The defect is only that `_AUTO_` never reaches that branch. **[TBD: confirm the syntax, for example on a scratch table]**
 
-Config: in Dev, `bkpf` had `liquid_cluster_expression = '_ATUO_'`, a typo for `_AUTO_`. Version 3 treated it as a column name, so `CLUSTER BY` failed, and `vacuum_and_optimize` ran `OPTIMIZE FULL` on every sync. The owner corrected the Dev row on 2026-12-16. The code still does not validate the value, so a similar typo would fail the same way. **[TBD: check production rows for similar typos]**
+Config: in Dev, `bkpf` had `liquid_cluster_expression = '_ATUO_'`, a typo for `_AUTO_`. Version 3 treated it as a column name, so `CLUSTER BY` failed, and `vacuum_and_optimize` ran `OPTIMIZE FULL` on every sync. The owner corrected the Dev row on 2026-12-16. The code still does not validate the value, so a similar typo would fail the same way. **[TBD: check production rows for similar typos]** Production read 2026-12-16: 82 rows use `_AUTO_` and 2 use explicit columns (`pra_acct_doc`, `ztuom_wc_group`); no other values.
 
-**Status: code correction.**
+**Status: fixed and tested (2026-12-16, commits `12ab5a1` and `1bf8feb`, fix plan item 3.2, decision D6).** `CLUSTER BY AUTO` is confirmed on a scratch table and is used for `_AUTO_` (any case). The clustering is changed only when it differs from the config, and tables with no expression are left as they are. Validating values such as `_ATUO_` is fix plan item 3.5 (open).
 
 ### 3.3 High: `post_creation_sql` runs against HANA
 `exec_query` decides where a query runs from its `jdbc_option` argument. A non-empty dict sends the query to HANA over JDBC. `None` or `{}` runs it with `spark.sql` in Databricks.
@@ -124,9 +124,9 @@ Sections 3.7 to 3.14 come from a static QA review of `version3/` on 2026-12-16. 
 - `partitionBy("A, B")` treats a multi-column expression as one column name.
 - `sync_liquid_cluster` runs `CLUSTER BY AUTO` on every table without a cluster expression, partitioned ones included. Databricks does not allow clustering and partitioning on the same table, so that step fails (logged and ignored).
 
-Impact depends on how many config rows set `partition_expression`. **[TBD: count of tables with `partition_expression`]**
+Impact depends on how many config rows set `partition_expression`. Read 2026-12-16: 0 rows in Dev and 0 of 348 in production.
 
-**Status: open (QA 2026-12-16).**
+**Status: fixed (2026-12-16, commit `12ab5a1`, fix plan item 3.3, decision D4).** Partitioning is not supported: `partition_expression` is ignored with a warning and writes are unpartitioned. Not exercised with a partitioned table, because none exists.
 
 ### 3.8 High: a run never reports failed tables to the job
 - `sync_sap_data_to_raw` returns `True` after the loop no matter how many tables failed (line 1943).
@@ -139,7 +139,7 @@ Fix: raise an exception when any table failed, or use `dbutils.notebook.exit()`.
 ### 3.9 Medium: de-duplication can delete every copy of a key
 The `DELETE` in `dedup_target_table` (line 1598) matches on primary key plus audit timestamps. If the `rn = 1` row and an `rn > 1` row have the same timestamps, both are deleted. Rows written in the same commit get the same `current_timestamp()`, so this happens when a key appears twice in one batch. The fix for 3.1 does not fix this. It needs a unique row identifier or a rewrite of the delete step.
 
-**Status: open (QA 2026-12-16).**
+**Status: fixed and tested (2026-12-16, commit `12ab5a1`, fix plan item 2.1, decision D3).** Copies that share the newest timestamp are kept and logged as ties, so a key never loses all its rows (Dev scratch test, run `202632547882728`).
 
 ### 3.10 Medium: `OPTIMIZE ... FULL` runs on every sync
 `vacuum_and_optimize` (line 1513) runs `OPTIMIZE ... FULL` on every run for tables with explicit cluster keys. FULL forces a recluster of all records ([Databricks docs](https://docs.databricks.com/gcp/en/tables/operations/optimize)), which is expensive for IntraDaily runs. Version 2 has the same code.
@@ -149,12 +149,12 @@ The `DELETE` in `dedup_target_table` (line 1598) matches on primary key plus aud
 ### 3.11 Medium: de-duplication scans the whole table every run
 `ROW_NUMBER()` in `dedup_target_table` runs over every row of the target table, not only the keys loaded in this run. This is costly on large SAP tables.
 
-**Status: open (QA 2026-12-16).**
+**Status: fixed (2026-12-16, commit `12ab5a1`, fix plan item 2.1, decision D3).** Only keys with a row inserted in this run are checked. This is tested on a scratch table and on `pra_acc_doc_hdr` (5.8M rows), but not yet on `bseg` or `pra_acct_doc`.
 
 ### 3.12 Medium: `LIMIT/OFFSET` paging without `ORDER BY`
 When the source has no primary key, `order_by_clause` is empty (line 1250). HANA does not guarantee page order, so rows can be read twice or skipped. Without a key, de-duplication cannot repair this. Even with a key, rows deleted at the source during the read shift the pages and a row can be skipped.
 
-**Status: open (QA 2026-12-16).**
+**Status: not fixing for now (owner, 2026-12-16, decision D5 skipped).**
 
 ### 3.13 Medium: `audit_columns` is required but not validated
 - `json.loads(df_tbl2sync.audit_columns)` in `load_data_from_source_system` (line 1350) fails for every table if `source_system.audit_columns` is NULL.
@@ -165,7 +165,7 @@ When the source has no primary key, `order_by_clause` is empty (line 1250). HANA
 ### 3.14 Low
 - The source row count (`select count(*)` on the full source table) runs on every sync, including incremental ones. This is cheap on HANA column tables, but it reads the whole table's row count each run.
 - `dedup_target_table` logs `"... {table_name} ..."` without the `f` prefix, and calls `lg.info` without the `None` check used elsewhere. `get_target_table_timestamp` and `run_post_sync_sql` also call `lg` without the check.
-- Housekeeping still runs before the load (the version 2 fix is not in version 3).
+- Housekeeping still runs before the load (the version 2 fix is not in version 3). **Fixed and tested (2026-12-16, commit `12ab5a1`, fix plan item 4.3, decision D7):** runs after a successful load, failures are warnings.
 - The notebook's fallback defaults use category `%`, so a run without widgets syncs every category.
 - **Inconsistent timestamp checks.** `timestamp_expression` and `timestamp_query` are tested with `is None` at lines 924 and 1387, but by truthiness at line 680. An empty string in config makes a table "append" with no timestamp filter, so the full table is appended on every run.
 - **Narrow timestamp format.** The adjustment in `get_target_table_timestamp` (line 947) accepts only `YYYYMMDD` or `YYYYMMDDHHMMSS`. A `TIMESTAMPL` value with a fraction, or a HANA `TIMESTAMP` string, makes the table fail on every run.
@@ -184,8 +184,8 @@ When the source has no primary key, `order_by_clause` is empty (line 1250). HANA
 ## 4. Open questions
 1. Is version 3 intended to replace version 2 in production, and when? It lacks parallel loads, the two version 2 fixes, and the deletion work.
 2. Access to `bi_test.db_jobctl` to document the config rows and metadata queries.
-3. Should tables without a `liquid_cluster_expression` be clustered automatically (3.2)?
-4. How many config rows set `partition_expression`, and should those tables move to liquid clustering (3.7)?
+3. Should tables without a `liquid_cluster_expression` be clustered automatically (3.2)? Implemented as "no, leave them as they are" (version 2 behaviour); owner to confirm.
+4. ~~How many config rows set `partition_expression`?~~ Answered 2026-12-16: none in Dev or production (3.7).
 5. Does the production `audit_columns` config row use `tgt_column_nullability` or `nullability` for `zdtim_updated_utc` (3.14)? Dev uses the correct key.
 
 ## 5. To-do list

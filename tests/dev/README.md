@@ -10,6 +10,10 @@ Test environment: Dev workspace `hilcorp-ops-dev.cloud.databricks.com` (CLI prof
 | `smoke_v3.py` | `dif_version3/tests/smoke_v3` | Read-only check: module imports from the deployment, config tables readable, secret keys present, HANA reachable. |
 | `run_v3_sync.py` | `dif_version3/tests/run_v3_sync` | Runs the real entry-point notebook against the Dev config. **Loads data** into the target tables. |
 | `smoke_v3_run.json` | — | One-time run spec for the smoke test. |
+| `test_batch1_failures.py`, `batch1_runs.json` | `dif_version3/tests/test_batch1_failures` | Batch 1 error-reporting tests (I9, I10, I1). **Loads data** (MISC). |
+| `test_batch2_scratch.py` | `dif_version3/tests/test_batch2_scratch` | De-dup, clustering and housekeeping on scratch tables `zz_dif_dedup_test` and `zz_dif_cluster_test` (created and dropped). No HANA access. |
+| `test_batch2_sync_runs.py` | `dif_version3/tests/test_batch2_sync_runs` | Real loads for one category, optionally limited to some tables (widget `tables`), repeated `runs` times; checks housekeeping order, clustering, duplicate keys. **Loads data.** |
+| `batch2_runs.json` | — | Run spec: scratch tests, MISC twice, `pra_acc_doc_hdr` twice. Avoids `bseg` (383M rows) and `pra_acct_doc` (15.3B rows). |
 
 ## Usage
 

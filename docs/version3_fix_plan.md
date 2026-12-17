@@ -50,11 +50,11 @@ This file drives the fixes for the issues in `version3_project_summary.md`. Sect
 |---|---|---|---|---|
 | D1 | Failure semantics (3.8): what should the job do when a table fails? | Keep loading the remaining tables, then fail the job if any table failed. | Accepted as recommended | Owner, 2026-12-16 |
 | D2 | `exec_query` strictness (3.5): raise on error everywhere, or only on critical steps? | Add a `raise_on_error` option. Use it for `CREATE TABLE`, `TRUNCATE`, source reads, writes and the timestamp MERGE. Keep comments, tags and properties as log-and-continue. | Accepted as recommended | Owner, 2026-12-16 |
-| D3 | De-dup design (3.1, 3.9, 3.11). | One rewrite: delete rows older than the newest copy of their key, and only check keys loaded in this run (`zdtim_created_utc >= sync_start_time`). Keep and log exact ties instead of deleting them. | Open | |
-| D4 | Partitioning (3.7): support it or move those tables to liquid clustering? | Count the tables first. If there are few, move them to liquid clustering. Otherwise create with `PARTITIONED BY`, split multi-column expressions, and skip clustering for partitioned tables. | Open | Dev: 0 tables use `partition_expression`. **[TBD: production count]** |
-| D5 | Paging without a primary key (3.12). | Read such tables in one pass (no `LIMIT/OFFSET`), or require a primary key for incremental loads. | Open | |
-| D6 | Clustering (3.2): is `CLUSTER BY AUTO` intended for every table without an expression? Which syntax is correct? | Confirm `CLUSTER BY AUTO` (no parentheses) on a scratch table. | Open | |
-| D7 | Housekeeping order (3.14): move OPTIMIZE/VACUUM after the load, as in the version 2 fix? | Yes. | Open | |
+| D3 | De-dup design (3.1, 3.9, 3.11). | One rewrite: delete rows older than the newest copy of their key, and only check keys loaded in this run (`zdtim_created_utc >= sync_start_time`). Keep and log exact ties instead of deleting them. | Accepted as recommended | Owner, 2026-12-16 |
+| D4 | Partitioning (3.7): support it or move those tables to liquid clustering? | Count the tables first. If there are few, move them to liquid clustering. Otherwise create with `PARTITIONED BY`, split multi-column expressions, and skip clustering for partitioned tables. | Accepted: no partitioning support. 0 tables use `partition_expression` in Dev and in production (`prod_data_ingestion_framework.config.saphana_source_table`, 348 rows, read 2026-12-16), so nothing moves. Version 3 ignores the column with a warning and writes unpartitioned. | Owner, 2026-12-16 |
+| D5 | Paging without a primary key (3.12). | Read such tables in one pass (no `LIMIT/OFFSET`), or require a primary key for incremental loads. | Skipped | Owner, 2026-12-16 |
+| D6 | Clustering (3.2): is `CLUSTER BY AUTO` intended for every table without an expression? Which syntax is correct? | Confirm `CLUSTER BY AUTO` (no parentheses) on a scratch table. | Accepted. Syntax confirmed on scratch table `bi_test.db_jobctl.zz_dif_cluster_syntax_test` (Dev SQL warehouse, dropped): `CLUSTER BY AUTO` sets `clusterByAuto = true`; `CLUSTER BY (AUTO)` and ``CLUSTER BY ( `_AUTO_` )`` fail with `DELTA_COLUMN_NOT_FOUND_IN_SCHEMA`. Tables with no expression are left as they are (version 2 behaviour); they are not switched to automatic clustering. **[TBD: owner to confirm the "left as they are" part]** | Owner, 2026-12-16 |
+| D7 | Housekeeping order (3.14): move OPTIMIZE/VACUUM after the load, as in the version 2 fix? | Yes. | Accepted as recommended, implemented as specified for version 2 (section 5, item 8 of `version2_project_summary.md`): after the load, de-dup and post-sync SQL, only on success, failure logged as a warning, before "Sync completed". | Owner, 2026-12-16 |
 | D8 | Notebook fallback (3.14): should missing widgets fail the run instead of using defaults with category `%`? | Fail when running as a job; keep defaults only for interactive runs. | Open | |
 
 ## 3. Work items
@@ -74,12 +74,12 @@ Commit: `98da7b8`. Unit tests: `tests/unit/test_batch1_error_reporting.py`, 15 p
 
 ### Batch 2: data correctness
 
-Commit: —
+Commit: `12ab5a1` (items 2.1, 3.2, 3.3, 4.3 together), fix `1bf8feb`. Unit tests: `tests/unit/test_batch2_3_4_dedup_cluster_housekeeping.py`, 30 tests; full suite 45 passed (run 2026-12-16 with `uv run --no-project --with pytest --with pandas pytest tests/unit -q`). 28 of the first 29 fail against baseline `782f821`; the one that passes checks the unchanged `OPTIMIZE FULL` rule. Dev runs (spec `tests/dev/batch2_runs.json`): `827542081974558` with code `12ab5a1` (scratch task failed on the quoting bug fixed in `1bf8feb`; MISC and `pra_acc_doc_hdr` tasks passed and do not use special-character cluster columns), and `202632547882728` with code `1bf8feb` (scratch task, all 14 checks passed). Deployed code verified identical to the commit before each run.
 
 | ID | Issue | Change | Depends on | Tests | Code modified | Tested |
 |---|---|---|---|---|---|---|
-| 2.1 | 3.1, 3.9, 3.11 | Rewrite `dedup_target_table` per D3. Also fix the missing `f` prefix in its log message. | D3 | I2, I3, I4 | No | No |
-| 2.2 | 3.12 | Handle tables without a primary key per D5 in `sync_table_data`. | D5 | I5 | No | No |
+| 2.1 | 3.1, 3.9, 3.11 | Rewrite `dedup_target_table` per D3. Also fix the missing `f` prefix in its log message. | D3 | I2, I3, I4 | Yes (2026-12-16, `12ab5a1`). Keeps the newest copy per key by the insert audit column (`zdtim_created_utc`); deletes only older copies, so a key never loses all rows; ties are kept, counted in `sync_rec["dedup_tied_keys"]` and logged as a warning. Only keys with a row inserted since `load_start_utc_micros` (Spark time captured before the first write) are checked; skipped when no rows were loaded. View, count and DELETE raise on error, so a failed de-dup fails the table. | Yes (2026-12-16, unit `test_2_1_*`, I2, I3, I4) |
+| 2.2 | 3.12 | Handle tables without a primary key per D5 in `sync_table_data`. | D5 | I5 | Skipped (D5) | Skipped (D5) |
 | 2.3 | 3.5 | A failed `TRUNCATE` for `wipeNload` stops the table before any rows are written. | 1.4 | I1 | No | No |
 
 ### Batch 3: behaviour
@@ -89,8 +89,8 @@ Commit: —
 | ID | Issue | Change | Depends on | Tests | Code modified | Tested |
 |---|---|---|---|---|---|---|
 | 3.1 | 3.3 | Run `post_creation_sql` with `spark.sql`: pass `{}` instead of `jdbc_options` in `check_and_create_target_table`. | — | I6 | No | No |
-| 3.2 | 3.2 | `sync_liquid_cluster`: compare `_AUTO_` before adding backticks, and stop running `CLUSTER BY NONE` then `AUTO` on every run. | D6 | I7, I8 | No | No |
-| 3.3 | 3.7 | Partitioning per D4. | D4 | I11 | No | No |
+| 3.2 | 3.2 | `sync_liquid_cluster`: compare `_AUTO_` before adding backticks, and stop running `CLUSTER BY NONE` then `AUTO` on every run. | D6 | I7, I8 | Yes (2026-12-16, `12ab5a1`, `1bf8feb`). Reads the current clustering from `DESCRIBE DETAIL` (`get_table_clustering`, which unquotes names such as `` `/PRA/DOC_NO` ``). NULL or empty: no change. `_AUTO_` (any case): `CLUSTER BY AUTO` only when automatic clustering is off. Column list: `CLUSTER BY (...)` only when the columns differ (case-insensitive). No more `CLUSTER BY NONE`. A bad value such as `_ATUO_` still fails the `ALTER` and is logged (validation is item 3.5). | Yes (2026-12-16, unit `test_3_2_*`, I7, I8) |
+| 3.3 | 3.7 | Partitioning per D4. | D4 | I11 | Yes (2026-12-16, `12ab5a1`). `partitionBy` removed from the write; a non-empty `partition_expression` is logged as a warning and ignored. `tbl_saphana_source_table.sql` column comment updated (the live Dev and production table comments are unchanged). | Yes (2026-12-16, I1/I2 loads unpartitioned). I11 not applicable: no table uses `partition_expression`. |
 | 3.4 | 3.13 | Validate `audit_columns` once in `sync_sap_data_to_raw` (not NULL, a non-empty JSON list, each entry has `tgt_column` and `dml_action`). Build `df_audit` with an explicit schema. | — | U6 | No | No |
 
 ### Batch 4: performance
@@ -101,7 +101,7 @@ Commit: —
 |---|---|---|---|---|---|---|
 | 4.1 | 3.10 | Run `OPTIMIZE ... FULL` only when the cluster keys were changed in this run; otherwise run plain `OPTIMIZE`. | 3.2 | I8 | No | No |
 | 4.2 | 3.14 | `get_operation_metrics_on_target_table`: read `history(1)` for the per-batch write metrics. | — | I2 | No | No |
-| 4.3 | 3.14 | Move OPTIMIZE/VACUUM after the load. | D7 | I2 | No | No |
+| 4.3 | 3.14 | Move OPTIMIZE/VACUUM after the load. | D7 | I2 | Yes (2026-12-16, `12ab5a1`). `vacuum_and_optimize` runs in `sync_sap_data_to_raw` after a successful load (which includes de-dup and post-sync SQL) and before "Sync completed"; not run for failed tables. OPTIMIZE and VACUUM failures are logged as warnings and do not fail the table. The `OPTIMIZE FULL` rule is unchanged (item 4.1). | Yes (2026-12-16, unit `test_4_3_*`, I1, I2) |
 
 ### Batch 5: low items
 
@@ -152,16 +152,16 @@ Each test runs version 3 against the scratch config from S3. For load tests, com
 | ID | Test table / scenario | What it checks | Passing |
 |---|---|---|---|
 | I1 | `wipeNload` table, first load and reload; one run with `TRUNCATE` made to fail | Table created with comments, tags, computed and audit columns; reload replaces rows; a failed `TRUNCATE` stops the table. | Partly (2026-12-16, run `181520969089645`): MISC run succeeded; `tj30t` history shows `TRUNCATE` then `WRITE` of 1,063 rows and the table holds 1,063 rows. Table creation and a failed `TRUNCATE` are not tested yet. |
-| I2 | Incremental table with a primary key, two runs with source changes between them | Only changed rows are read; after de-dup each key has one row, the newest. | No |
-| I3 | Incremental table with the same key twice in one batch | De-dup never deletes every copy of a key. | No |
-| I4 | Large incremental table | De-dup only checks keys loaded in this run (check the query plan or the run time). | No |
-| I5 | Table without a primary key | No duplicated or skipped rows across pages. | No |
+| I2 | Incremental table with a primary key, two runs with source changes between them | Only changed rows are read; after de-dup each key has one row, the newest. | Yes (2026-12-16, run `827542081974558`, `pra_acc_doc_hdr` only, 5.8M rows): run 1 read 15,788 rows, run 2 read 8 rows and de-dup deleted 8 older copies; after each run 0 keys loaded in the run had more than one row. Housekeeping logged after the load and before "Sync completed". |
+| I3 | Incremental table with the same key twice in one batch | De-dup never deletes every copy of a key. | Yes (2026-12-16, run `202632547882728`, scratch table `zz_dif_dedup_test`, dropped): a key with three copies kept the newest; a key whose two newest copies shared a timestamp kept both (tie warning, `dedup_tied_keys` = 1) and lost only its older copy; a key loaded before the run start was not checked; in whole-table mode every key kept at least one row. |
+| I4 | Large incremental table | De-dup only checks keys loaded in this run (check the query plan or the run time). | Partly (2026-12-16): the scoping is proven on the scratch table (I3), and de-dup on `pra_acc_doc_hdr` took 0.04 and 0.11 min. Not run on `bseg` (383M rows) or `pra_acct_doc` (15.3B rows). |
+| I5 | Table without a primary key | No duplicated or skipped rows across pages. | Skipped (D5) |
 | I6 | Table with `post_creation_sql` and `post_sync_sql` | `post_creation_sql` runs in Databricks; post-sync metrics are correct. | No |
-| I7 | Table with `liquid_cluster_expression = '_AUTO_'` | `clusterByAuto` is true after the run. | No |
-| I8 | Table with explicit cluster keys, two runs | Keys applied on the first run; second run does not run `OPTIMIZE FULL` or change the clustering. | No |
+| I7 | Table with `liquid_cluster_expression = '_AUTO_'` | `clusterByAuto` is true after the run. | Yes (2026-12-16): `tj30t` after both MISC runs in `827542081974558`; scratch table in `202632547882728`, with no `CLUSTER BY` on the repeat call. |
+| I8 | Table with explicit cluster keys, two runs | Keys applied on the first run; second run does not run `OPTIMIZE FULL` or change the clustering. | Partly (2026-12-16): clustering is applied once and not changed again (`tj30`, `pra_acc_doc_hdr` in `827542081974558`; scratch table with `/PRA/DOC_NO` in `202632547882728`). `OPTIMIZE FULL` still runs on every sync; that is item 4.1. |
 | I9 | A run with one table set up to fail between two good tables | The failed table is logged with its error and summary; the tables after it appear in the parsed summary. | Yes (2026-12-16, run `181520969089645`, notebook `test_batch1_failures`): failure injected for `tj30` (first MISC table); `tj30` reported failed with its error, `tj30t` completed (1,063 rows), run returned False, "Failed tables" line logged. MISC has no table before `tj30`. |
 | I10 | A run with no matching tables, and one with a missing secret | The job reports failure with the real error, not `AttributeError`. | Yes (2026-12-16, run `181520969089645`): both tasks failed with `RuntimeError`, no `AttributeError`. The cause is in the notebook output, not in the error message (see 1.1). |
-| I11 | Table with `partition_expression` | Per D4: loads succeed, and clustering is handled correctly. | No |
+| I11 | Table with `partition_expression` | Per D4: loads succeed, and clustering is handled correctly. | Not applicable (D4): no Dev or production table sets `partition_expression`. The warning path is covered by code review only. |
 | I12 | Renamed `prod_raw.sap` columns (copy of one affected table) | Column map matches all columns; no "not found" warnings; existing rows unchanged. | No |
 
 ## 5. Change log
@@ -177,3 +177,5 @@ Each test runs version 3 against the scratch config from S3. For load tests, com
 | 2026-12-16 | S5 | Cross-check: exported `dif_version3` code from Dev; `dataIngestionFramework.py` and `sap2databricks_raw_layer_main` match baseline `782f821` line for line. | Kiro |
 | 2026-12-16 | Batch 1 | Code (items 1.1–1.6), unit tests and Dev tests committed in `98da7b8`; Dev run `181520969089645`. | Kiro (earlier session) |
 | 2026-12-16 | Batch 1 | Verified: deployed Dev code matches `98da7b8`; 15 unit tests pass (13 fail on baseline); Dev run results checked; status columns updated. | Kiro |
+| 2026-12-16 | D3–D7 | Decisions recorded (D3, D4, D6, D7 accepted; D5 skipped). Production `partition_expression` count read (0). `CLUSTER BY AUTO` syntax checked on a scratch table. | Owner / Kiro |
+| 2026-12-16 | 2.1, 3.2, 3.3, 4.3 | Code in `12ab5a1` and `1bf8feb`; 45 unit tests pass; Dev runs `827542081974558` and `202632547882728`. | Kiro |
