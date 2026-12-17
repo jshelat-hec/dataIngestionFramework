@@ -42,7 +42,11 @@ This file drives the fixes for the issues in `version3_project_summary.md`. Sect
 | 100 | `TJ30` | `tj30` | MISC | wipeNload | `MANDT, STSMA, ESTAT` | 0 | No | No | I1, I8 |
 | 100 | `TJ30T` | `tj30t` | MISC | wipeNload | `_AUTO_` | 0 | No | No | I1, I7 |
 
-**Gaps** (need an extra config row or a one-off setup): I3 (same key twice in one batch), I5 (table without a primary key), I6 `post_creation_sql` part, I9 (a table set up to fail), I10 (no matching tables, missing secret), I11 (partitioned table). No Dev table uses `partition_expression`, so D4 depends on the production count.
+**`acdoca` row (added by the owner for I6, read 2026-12-17):** `SAPHANADB.ACDOCA` → `acdoca`, category ACCT, IntraDaily, incremental (`TIMESTAMP >= {_tstmp_token1_}`, `select max(TIMESTAMP) ...`), adjustment 1 minute, no liquid cluster expression (automatic clustering), `exclude_deletions = true`, `post_creation_sql = alter table dev_raw.sap.acdoca add primary key (RCLNT, RLDNR, RBUKRS, GJAHR, BELNR, DOCLN)`. Two problems for the test:
+- The SQL names `dev_raw.sap.acdoca`, not `bi_test.db_jobctl.acdoca`. Once item 3.1 sends `post_creation_sql` to Databricks, a test run would alter the Dev version 2 table `dev_raw.sap.acdoca` (created 2024-11-22). Change it to `bi_test.db_jobctl.acdoca` before running I6. **[TBD: owner to update the row]**
+- `post_creation_sql` runs only when the table is created. `bi_test.db_jobctl.acdoca` already exists (created 2026-12-17 14:27 UTC, 0 rows, no primary key), so it must be dropped before the I6 run.
+
+**Gaps** (need an extra config row or a one-off setup): I3 (same key twice in one batch), I5 (table without a primary key), I6 `post_creation_sql` part (`acdoca` row added, see above), I9 (a table set up to fail), I10 (no matching tables, missing secret), I11 (partitioned table). No Dev table uses `partition_expression`, so D4 depends on the production count.
 
 ## 2. Decisions
 
@@ -55,7 +59,22 @@ This file drives the fixes for the issues in `version3_project_summary.md`. Sect
 | D5 | Paging without a primary key (3.12). | Read such tables in one pass (no `LIMIT/OFFSET`), or require a primary key for incremental loads. | Skipped | Owner, 2026-12-16 |
 | D6 | Clustering (3.2): is `CLUSTER BY AUTO` intended for every table without an expression? Which syntax is correct? | Confirm `CLUSTER BY AUTO` (no parentheses) on a scratch table. | Accepted. Syntax confirmed on scratch table `bi_test.db_jobctl.zz_dif_cluster_syntax_test` (Dev SQL warehouse, dropped): `CLUSTER BY AUTO` sets `clusterByAuto = true`; `CLUSTER BY (AUTO)` and ``CLUSTER BY ( `_AUTO_` )`` fail with `DELTA_COLUMN_NOT_FOUND_IN_SCHEMA`. Tables with no expression (NULL or empty) use automatic clustering, the same as `_AUTO_`: `CLUSTER BY AUTO` once, no `CLUSTER BY NONE` first, no change on later runs. Predictive optimization, which chooses the keys, is enabled (inherited from the `hilcorp` metastore) for `bi_test` and `prod_raw.sap`. | Owner, 2026-12-16 (no-expression rule confirmed by owner the same day) |
 | D7 | Housekeeping order (3.14): move OPTIMIZE/VACUUM after the load, as in the version 2 fix? | Yes. | Accepted as recommended, implemented as specified for version 2 (section 5, item 8 of `version2_project_summary.md`): after the load, de-dup and post-sync SQL, only on success, failure logged as a warning, before "Sync completed". | Owner, 2026-12-16 |
-| D8 | Notebook fallback (3.14): should missing widgets fail the run instead of using defaults with category `%`? | Fail when running as a job; keep defaults only for interactive runs. | Open | |
+| D8 | Notebook fallback (3.14): should missing widgets fail the run instead of using defaults with category `%`? | Fail when running as a job; keep defaults only for interactive runs. | Accepted: fail the job when widgets are missing. | Owner, 2026-12-17 |
+
+### 2.1 Item decisions (owner, 2026-12-17)
+
+| Item | Decision |
+|---|---|
+| 2.3 | Approved. The log record must show the failure: the failed `TRUNCATE` is logged as an error, `sync_rec["error"]` names the step, and the table is reported as failed in the Sync Summary and parsed log. |
+| 3.4 | Approved. |
+| 3.5 | Skipped. No validation of `liquid_cluster_expression`; a bad value fails the `ALTER` and is logged. |
+| 4.2 | Owner asked for clarification. See the note under item 4.2. |
+| 5.1, 5.2, 5.3, 5.5, 5.6, 5.7, 5.8, 5.9, 5.10, 5.12, 5.13 | Approved. |
+| 5.4 | Approved with a change: a NULL `batch_size` defaults to 1,000,000. |
+| 5.11 | Approved through D8. |
+| 5.14 | No. Date-only timestamps keep the current adjustment. |
+| 6.1 | Not yet. |
+| I6 | Owner added an `acdoca` config row in Dev for the `post_creation_sql` test. See section 1.1. |
 
 ## 3. Work items
 
@@ -80,7 +99,7 @@ Commit: `12ab5a1` (items 2.1, 3.2, 3.3, 4.3 together), fix `1bf8feb`, D6 no-expr
 |---|---|---|---|---|---|---|
 | 2.1 | 3.1, 3.9, 3.11 | Rewrite `dedup_target_table` per D3. Also fix the missing `f` prefix in its log message. | D3 | I2, I3, I4 | Yes (2026-12-16, `12ab5a1`). Keeps the newest copy per key by the insert audit column (`zdtim_created_utc`); deletes only older copies, so a key never loses all rows; ties are kept, counted in `sync_rec["dedup_tied_keys"]` and logged as a warning. Only keys with a row inserted since `load_start_utc_micros` (Spark time captured before the first write) are checked; skipped when no rows were loaded. View, count and DELETE raise on error, so a failed de-dup fails the table. | Yes (2026-12-16, unit `test_2_1_*`, I2, I3, I4) |
 | 2.2 | 3.12 | Handle tables without a primary key per D5 in `sync_table_data`. | D5 | I5 | Skipped (D5) | Skipped (D5) |
-| 2.3 | 3.5 | A failed `TRUNCATE` for `wipeNload` stops the table before any rows are written. | 1.4 | I1 | No | No |
+| 2.3 | 3.5 | A failed `TRUNCATE` for `wipeNload` stops the table before any rows are written. The log shows the failure: error line, `sync_rec["error"]` naming the `TRUNCATE` step, table reported as failed (owner, 2026-12-17). | 1.4 | I1 | No | No |
 
 ### Batch 3: behaviour
 
@@ -92,6 +111,7 @@ Commit: —
 | 3.2 | 3.2 | `sync_liquid_cluster`: compare `_AUTO_` before adding backticks, and stop running `CLUSTER BY NONE` then `AUTO` on every run. | D6 | I7, I8 | Yes (2026-12-16, `12ab5a1`, `1bf8feb`). Reads the current clustering from `DESCRIBE DETAIL` (`get_table_clustering`, which unquotes names such as `` `/PRA/DOC_NO` ``). NULL, empty or `_AUTO_` (any case): `CLUSTER BY AUTO` only when automatic clustering is off (NULL/empty changed from "no change" in `0fd7a7a`, D6). Column list: `CLUSTER BY (...)` only when the columns differ (case-insensitive). No more `CLUSTER BY NONE`. A bad value such as `_ATUO_` still fails the `ALTER` and is logged (validation is item 3.5). | Yes (2026-12-16, unit `test_3_2_*` incl. `test_3_2_no_expression_*`, I7, I8; D6 no-expression rule: scratch checks `D6_null_*` and `bseg` in run `517893741006329`) |
 | 3.3 | 3.7 | Partitioning per D4. | D4 | I11 | Yes (2026-12-16, `12ab5a1`). `partitionBy` removed from the write; a non-empty `partition_expression` is logged as a warning and ignored. `tbl_saphana_source_table.sql` column comment updated (the live Dev and production table comments are unchanged). | Yes (2026-12-16, I1/I2 loads unpartitioned). I11 not applicable: no table uses `partition_expression`. |
 | 3.4 | 3.13 | Validate `audit_columns` once in `sync_sap_data_to_raw` (not NULL, a non-empty JSON list, each entry has `tgt_column` and `dml_action`). Build `df_audit` with an explicit schema. | — | U6 | No | No |
+| 3.5 | 3.2 (config) | Validate `liquid_cluster_expression` (reject values such as `_ATUO_`). | — | — | Skipped (owner, 2026-12-17) | Skipped |
 
 ### Batch 4: performance
 
@@ -100,7 +120,7 @@ Commit: item 4.1 `a1acfc1` (option 1, owner 2026-12-17). Unit tests: 13 `test_4_
 | ID | Issue | Change | Depends on | Tests | Code modified | Tested |
 |---|---|---|---|---|---|---|
 | 4.1 | 3.10 | Run `OPTIMIZE ... FULL` only when the cluster keys were changed in this run; otherwise run plain `OPTIMIZE`. Proposed design: `sync_liquid_cluster` records in `sync_rec` whether it ran an `ALTER TABLE ... CLUSTER BY (...)`; `vacuum_and_optimize` adds `FULL` only then. Optional later step: make per-sync OPTIMIZE/VACUUM configurable, since predictive optimization already maintains these managed tables. | 3.2 | I8 | Yes (2026-12-17, `a1acfc1`). As proposed (option 1): `init_sync_rec` adds `cluster_keys_changed = False`; `sync_liquid_cluster` sets it to True only after a successful `ALTER TABLE ... CLUSTER BY (...)`; `vacuum_and_optimize` takes `sync_rec` and adds `FULL` only when the flag is set, and logs "running OPTIMIZE FULL". Switching to `CLUSTER BY AUTO` does not set the flag. The log line parsed for "Optimize Time (min)" is unchanged. Known limit: if the sync that changed the keys fails before housekeeping, a later sync does not run FULL; plain `OPTIMIZE` and predictive optimization cluster new data only. | Yes (2026-12-17, unit `test_4_1_*`, Dev run `126359817218016`: scratch checks `4_1_*` all passed; MISC two runs passed, and `tj30` Delta history shows OPTIMIZE `isFull = false` for both runs, versus `true` for the three runs before) |
-| 4.2 | 3.14 | `get_operation_metrics_on_target_table`: read `history(1)` for the per-batch write metrics. | — | I2 | No | No |
+| 4.2 | 3.14 | `get_operation_metrics_on_target_table`: read only recent history for the per-batch write metrics. After each batch write, the code reads the row count it just wrote (`numOutputRows`) from the table's Delta history. It calls `history()` with no limit, which returns every commit still kept (30 days by default), then filters and sorts them. On tables written many times a day this reads thousands of history rows per batch. `history(1)` alone is not safe here: predictive optimization can commit an OPTIMIZE between the write and the read, and the code would then get the wrong commit. Proposed: `history(20)` plus the existing operation filter. Gain is small (seconds per batch). **[TBD: owner decision after clarification]** | — | I2 | No | No |
 | 4.3 | 3.14 | Move OPTIMIZE/VACUUM after the load. | D7 | I2 | Yes (2026-12-16, `12ab5a1`). `vacuum_and_optimize` runs in `sync_sap_data_to_raw` after a successful load (which includes de-dup and post-sync SQL) and before "Sync completed"; not run for failed tables. OPTIMIZE and VACUUM failures are logged as warnings and do not fail the table. The `OPTIMIZE FULL` rule is unchanged (item 4.1). | Yes (2026-12-16, unit `test_4_3_*`, I1, I2) |
 
 ### Batch 5: low items
@@ -112,7 +132,7 @@ Commit: —
 | 5.1 | 3.14 | Use one check (empty or NULL) for `timestamp_expression` and `timestamp_query` in all places. | — | U2 | No | No |
 | 5.2 | 3.14 | Timestamp adjustment: accept `TIMESTAMPL` values with a fraction and HANA `TIMESTAMP` strings, or log a clear error. | — | U3 | No | No |
 | 5.3 | 3.14 | `build_where_clause_for_sync`: don't leave `{_tstmp_token2_}` in the WHERE clause when only timestamp1 has a value. | — | U2 | No | No |
-| 5.4 | 3.14 | Treat NULL `batch_size` as a single read, or reject it with a clear error. | — | U7 | No | No |
+| 5.4 | 3.14 | A NULL `batch_size` defaults to 1,000,000 (owner, 2026-12-17). | — | U7 | No | No |
 | 5.5 | 3.14 | Warn when `load_type` is set to a value other than `wipeNload`; update the DDL comment to the supported values. | — | U7 | No | No |
 | 5.6 | 3.14 | `run_post_sync_sql`: include `UPDATE` and `INSERT` in the metrics filter and report the matching row count. | — | I6 | No | No |
 | 5.7 | 3.14 | `add_additional_columns`: omit `COMMENT` when `tgt_column_comment` is missing. | — | I1 | No | No |
@@ -122,7 +142,7 @@ Commit: —
 | 5.11 | 3.14 | Notebook fallback per D8. | D8 | I10 | No | No |
 | 5.12 | 3.14 | `tbl_source_system.sql`: fix `"nullability"` to `"tgt_column_nullability"` in the `audit_columns` example, and check the config row. | — | Review | No | No |
 | 5.13 | 3.14 | `tbl_saphana_source_table.sql`: add comments for `post_sync_sql` and `exclude_deletions`; decide whether to add a uniqueness check on config rows. | — | Review | No | No |
-| 5.14 | 3.11 | Date-only timestamps (`YYYYMMDD`): `timestamp_adjustment_minutes` moves them back a whole day, so each sync re-reads everything since yesterday (seen on `bseg`: 1,485,333 of 1,485,438 rows re-read were older copies). Option: skip the adjustment for date-only values. | **[TBD: owner decision]** | U3, I2 | No | No |
+| 5.14 | 3.11 | Date-only timestamps (`YYYYMMDD`): `timestamp_adjustment_minutes` moves them back a whole day, so each sync re-reads everything since yesterday (seen on `bseg`: 1,485,333 of 1,485,438 rows re-read were older copies). Option: skip the adjustment for date-only values. | Owner: no (2026-12-17) | U3, I2 | Skipped | Skipped |
 
 ### Batch 6: pre-deployment
 
@@ -130,7 +150,7 @@ Commit: —
 
 | ID | Issue | Change | Depends on | Tests | Code modified | Tested |
 |---|---|---|---|---|---|---|
-| 6.1 | 3.6 | Rename the `prod_raw.sap` columns that hold substituted special characters (for example `_SAPF15_STATUS`) to the SAP names, just before cutover. | List of affected tables and columns | I12 | No | No |
+| 6.1 | 3.6 | Rename the `prod_raw.sap` columns that hold substituted special characters (for example `_SAPF15_STATUS`) to the SAP names, just before cutover. | List of affected tables and columns. Owner: not yet (2026-12-17). | I12 | No | No |
 
 ## 4. Tests
 
@@ -183,3 +203,4 @@ Each test runs version 3 against the scratch config from S3. For load tests, com
 | 2026-12-16 | D6, 3.2 | Owner confirmed: tables with no expression use `CLUSTER BY AUTO`. Code `0fd7a7a`, Dev tests `e867bcb`; 49 unit tests pass (4 new fail on the previous code). | Owner / Kiro |
 | 2026-12-16 | 2.1 (I4), D6 | Dev run `517893741006329`: scratch checks (16 of 16) and two `bseg` syncs passed; whole-table duplicate check on `bseg` clean. Recommendation for 4.1 recorded. | Kiro |
 | 2026-12-17 | 4.1 | Owner chose option 1. Code `a1acfc1`; 61 unit tests pass (13 new fail on the previous code); Dev run `126359817218016` passed (scratch 22 of 22 checks, MISC two runs; `tj30` OPTIMIZE `isFull = false`). | Owner / Kiro |
+| 2026-12-17 | D8, items | Owner decisions recorded in section 2.1 (approved: 2.3, 3.4, 5.1–5.13 with 5.4 defaulting to 1,000,000; skipped: 3.5, 5.14; not yet: 6.1; 4.2 clarified). `acdoca` config row checked for I6. | Owner / Kiro |
