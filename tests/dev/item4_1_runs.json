@@ -1,0 +1,44 @@
+{
+  "run_name": "dif_version3 4.1 tests (OPTIMIZE FULL only when cluster keys change)",
+  "timeout_seconds": 5400,
+  "tasks": [
+    {
+      "task_key": "scratch_dedup_cluster_housekeeping",
+      "existing_cluster_id": "0608-022458-88rhs0bf",
+      "notebook_task": {
+        "notebook_path": "/Workspace/Users/jshelat@hilcorp.com/dif_version3/tests/test_batch2_scratch",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "catalog_name": "bi_test.db_jobctl",
+          "source_type": "saphana",
+          "source_system": "s4p"
+        }
+      },
+      "libraries": [
+        { "jar": "/Volumes/dev_data_ingestion_framework/config/object_repo/ngdbc.jar" }
+      ]
+    },
+    {
+      "task_key": "misc_two_runs",
+      "depends_on": [ { "task_key": "scratch_dedup_cluster_housekeeping" } ],
+      "run_if": "ALL_DONE",
+      "existing_cluster_id": "0608-022458-88rhs0bf",
+      "notebook_task": {
+        "notebook_path": "/Workspace/Users/jshelat@hilcorp.com/dif_version3/tests/test_batch2_sync_runs",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "catalog_name": "bi_test.db_jobctl",
+          "source_type": "saphana",
+          "source_system": "s4p",
+          "data_sync_category": "MISC",
+          "data_sync_frequency": "IntraDaily",
+          "tables": "",
+          "runs": "2"
+        }
+      },
+      "libraries": [
+        { "jar": "/Volumes/dev_data_ingestion_framework/config/object_repo/ngdbc.jar" }
+      ]
+    }
+  ]
+}

@@ -95,11 +95,11 @@ Commit: —
 
 ### Batch 4: performance
 
-Commit: —
+Commit: item 4.1 `a1acfc1` (option 1, owner 2026-12-17). Unit tests: 13 `test_4_1_*` tests in `tests/unit/test_batch2_3_4_dedup_cluster_housekeeping.py`; full suite 61 passed (2026-12-17, `uv run --no-project --with pytest --with pandas pytest tests/unit -q`); all 13 fail against the code before `a1acfc1`. Dev run `126359817218016` (spec `tests/dev/item4_1_runs.json`), deployed code identical to `a1acfc1`. Item 4.3: see batch 2.
 
 | ID | Issue | Change | Depends on | Tests | Code modified | Tested |
 |---|---|---|---|---|---|---|
-| 4.1 | 3.10 | Run `OPTIMIZE ... FULL` only when the cluster keys were changed in this run; otherwise run plain `OPTIMIZE`. Proposed design: `sync_liquid_cluster` records in `sync_rec` whether it ran an `ALTER TABLE ... CLUSTER BY (...)`; `vacuum_and_optimize` adds `FULL` only then. Optional later step: make per-sync OPTIMIZE/VACUUM configurable, since predictive optimization already maintains these managed tables. | 3.2 | I8 | No | No |
+| 4.1 | 3.10 | Run `OPTIMIZE ... FULL` only when the cluster keys were changed in this run; otherwise run plain `OPTIMIZE`. Proposed design: `sync_liquid_cluster` records in `sync_rec` whether it ran an `ALTER TABLE ... CLUSTER BY (...)`; `vacuum_and_optimize` adds `FULL` only then. Optional later step: make per-sync OPTIMIZE/VACUUM configurable, since predictive optimization already maintains these managed tables. | 3.2 | I8 | Yes (2026-12-17, `a1acfc1`). As proposed (option 1): `init_sync_rec` adds `cluster_keys_changed = False`; `sync_liquid_cluster` sets it to True only after a successful `ALTER TABLE ... CLUSTER BY (...)`; `vacuum_and_optimize` takes `sync_rec` and adds `FULL` only when the flag is set, and logs "running OPTIMIZE FULL". Switching to `CLUSTER BY AUTO` does not set the flag. The log line parsed for "Optimize Time (min)" is unchanged. Known limit: if the sync that changed the keys fails before housekeeping, a later sync does not run FULL; plain `OPTIMIZE` and predictive optimization cluster new data only. | Yes (2026-12-17, unit `test_4_1_*`, Dev run `126359817218016`: scratch checks `4_1_*` all passed; MISC two runs passed, and `tj30` Delta history shows OPTIMIZE `isFull = false` for both runs, versus `true` for the three runs before) |
 | 4.2 | 3.14 | `get_operation_metrics_on_target_table`: read `history(1)` for the per-batch write metrics. | — | I2 | No | No |
 | 4.3 | 3.14 | Move OPTIMIZE/VACUUM after the load. | D7 | I2 | Yes (2026-12-16, `12ab5a1`). `vacuum_and_optimize` runs in `sync_sap_data_to_raw` after a successful load (which includes de-dup and post-sync SQL) and before "Sync completed"; not run for failed tables. OPTIMIZE and VACUUM failures are logged as warnings and do not fail the table. The `OPTIMIZE FULL` rule is unchanged (item 4.1). | Yes (2026-12-16, unit `test_4_3_*`, I1, I2) |
 
@@ -182,3 +182,4 @@ Each test runs version 3 against the scratch config from S3. For load tests, com
 | 2026-12-16 | 2.1, 3.2, 3.3, 4.3 | Code in `12ab5a1` and `1bf8feb`; 45 unit tests pass; Dev runs `827542081974558` and `202632547882728`. | Kiro |
 | 2026-12-16 | D6, 3.2 | Owner confirmed: tables with no expression use `CLUSTER BY AUTO`. Code `0fd7a7a`, Dev tests `e867bcb`; 49 unit tests pass (4 new fail on the previous code). | Owner / Kiro |
 | 2026-12-16 | 2.1 (I4), D6 | Dev run `517893741006329`: scratch checks (16 of 16) and two `bseg` syncs passed; whole-table duplicate check on `bseg` clean. Recommendation for 4.1 recorded. | Kiro |
+| 2026-12-17 | 4.1 | Owner chose option 1. Code `a1acfc1`; 61 unit tests pass (13 new fail on the previous code); Dev run `126359817218016` passed (scratch 22 of 22 checks, MISC two runs; `tj30` OPTIMIZE `isFull = false`). | Owner / Kiro |

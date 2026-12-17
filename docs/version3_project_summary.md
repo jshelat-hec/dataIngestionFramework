@@ -146,7 +146,7 @@ The `DELETE` in `dedup_target_table` (line 1598) matches on primary key plus aud
 
 Recommendation (2026-12-16, fix plan item 4.1): run `OPTIMIZE ... FULL` only in the sync where `sync_liquid_cluster` changed the cluster keys, and plain `OPTIMIZE` otherwise. Plain `OPTIMIZE` on a liquid-clustered table clusters only data that is not yet clustered, so FULL is needed only when existing data was laid out by different keys. Predictive optimization is enabled for `bi_test` and `prod_raw.sap`, so Databricks also runs `OPTIMIZE` and `VACUUM` on these managed tables on its own; the per-sync housekeeping could later become optional. In production only `pra_acct_doc` and `ztuom_wc_group` have explicit keys, so today the cost falls mainly on `pra_acct_doc` (15.3 billion rows in Dev).
 
-**Status: open (QA 2026-12-16).**
+**Status: fixed and tested (2026-12-17, commit `a1acfc1`, fix plan item 4.1, option 1 chosen by the owner).** `OPTIMIZE ... FULL` runs only in the sync where `sync_liquid_cluster` changed the cluster keys; otherwise plain `OPTIMIZE` runs. Dev run `126359817218016`: scratch-table checks passed, and two MISC syncs ran plain `OPTIMIZE` on `tj30` (Delta history `isFull = false`, previously `true` on every sync). Not yet run on `pra_acct_doc`.
 
 ### 3.11 Medium: de-duplication scans the whole table every run
 `ROW_NUMBER()` in `dedup_target_table` runs over every row of the target table, not only the keys loaded in this run. This is costly on large SAP tables.

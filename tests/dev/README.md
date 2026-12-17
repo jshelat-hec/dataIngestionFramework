@@ -15,6 +15,7 @@ Test environment: Dev workspace `hilcorp-ops-dev.cloud.databricks.com` (CLI prof
 | `test_batch2_sync_runs.py` | `dif_version3/tests/test_batch2_sync_runs` | Real loads for one category, optionally limited to some tables (widget `tables`), repeated `runs` times; checks housekeeping order, clustering, duplicate keys. **Loads data.** |
 | `batch2_runs.json` | — | Run spec: scratch tests, MISC twice, `pra_acc_doc_hdr` twice. Avoids `bseg` (383M rows) and `pra_acct_doc` (15.3B rows). |
 | `batch2_bseg_runs.json` | — | Run spec: scratch tests, then `bseg` (ACCT) twice. Large-table de-dup test (I4); about 20 minutes on the Dev cluster. |
+| `item4_1_runs.json` | — | Run spec for fix plan item 4.1: scratch tests (includes the `4_1_*` checks), then MISC twice. About 8 minutes. |
 
 ## Usage
 
