@@ -158,7 +158,7 @@ Observed on `bseg`: the second sync re-read 1,485,438 rows, and all but 105 were
 ### 3.12 Medium: `LIMIT/OFFSET` paging without `ORDER BY`
 When the source has no primary key, `order_by_clause` is empty (line 1250). HANA does not guarantee page order, so rows can be read twice or skipped. Without a key, de-duplication cannot repair this. Even with a key, rows deleted at the source during the read shift the pages and a row can be skipped.
 
-**Status: not fixing for now (owner, 2026-12-16, decision D5 skipped).**
+**Status: not fixing for now (owner, 2026-12-16, decision D5 skipped).** **Partly fixed and tested (2026-12-17, commit `c788551`, fix plan item 2.4, owner request):** when the source has no primary key but the target has one (for example `acdoca`, whose key comes from `post_creation_sql`), the read is ordered by the target key. Tested with unit tests (U8) and Dev run `1070844765250649` (I13). Tables with no key in either place still read without `ORDER BY` (D5). Rows deleted at the source during a read can still shift the pages.
 
 ### 3.13 Medium: `audit_columns` is required but not validated
 - `json.loads(df_tbl2sync.audit_columns)` in `load_data_from_source_system` (line 1350) fails for every table if `source_system.audit_columns` is NULL.
