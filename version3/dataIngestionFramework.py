@@ -1057,9 +1057,9 @@ def sync_liquid_cluster(dif_spark: SparkSession, df_tbl2sync: Row, df_column_map
     the current clustering differs from the config.
 
     Rules:
-      1. NULL or empty: the table's clustering is left unchanged.
-      2. '_AUTO_' (any case): ALTER TABLE ... CLUSTER BY AUTO, unless automatic clustering is already on.
-      3. A column list: ALTER TABLE ... CLUSTER BY (`col1`, `col2`, ...), unless the table is already
+      1. NULL, empty or '_AUTO_' (any case): ALTER TABLE ... CLUSTER BY AUTO, unless automatic clustering
+         is already on (fix plan D6: tables without an expression use automatic clustering).
+      2. A column list: ALTER TABLE ... CLUSTER BY (`col1`, `col2`, ...), unless the table is already
          clustered by those columns in that order (names compared case-insensitively).
     Args:
         dif_spark (SparkSession): Active Spark session
@@ -1075,7 +1075,7 @@ def sync_liquid_cluster(dif_spark: SparkSession, df_tbl2sync: Row, df_column_map
     try:
         mode, columns = parse_liquid_cluster_expression(df_tbl2sync.liquid_cluster_expression)
         if mode == "none":
-            return True
+            mode = "auto"               # D6: no expression means automatic clustering
 
         current = get_table_clustering(dif_spark, table_name, lg)
         if current is None:

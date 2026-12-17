@@ -124,10 +124,24 @@ def test_3_2_columns_when_table_is_auto_alters():
     assert _alters(spark) == ["ALTER TABLE c.s.t1 CLUSTER BY (`MANDT`)"]
 
 
-def test_3_2_no_expression_leaves_table_untouched():
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_3_2_no_expression_switches_to_cluster_by_auto(value):
+    # D6 (owner, 2026-12-16): tables without an expression use automatic clustering
     spark = _FakeSpark(_detail(False, []))
+    assert dif.sync_liquid_cluster(spark, _tbl(liquid_cluster_expression=value), None, None) is True
+    assert _alters(spark) == ["ALTER TABLE c.s.t1 CLUSTER BY AUTO"]     # no CLUSTER BY NONE first
+
+
+def test_3_2_no_expression_replaces_explicit_keys_with_auto():
+    spark = _FakeSpark(_detail(False, ["MANDT"]))
     assert dif.sync_liquid_cluster(spark, _tbl(liquid_cluster_expression=None), None, None) is True
-    assert spark.queries == []          # no DESCRIBE, no CLUSTER BY NONE / AUTO
+    assert _alters(spark) == ["ALTER TABLE c.s.t1 CLUSTER BY AUTO"]
+
+
+def test_3_2_no_expression_auto_already_on_makes_no_change():
+    spark = _FakeSpark(_detail(True, []))
+    assert dif.sync_liquid_cluster(spark, _tbl(liquid_cluster_expression=None), None, None) is True
+    assert _alters(spark) == []
 
 
 def test_3_2_failed_alter_returns_false_and_logs(caplog):

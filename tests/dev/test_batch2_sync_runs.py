@@ -113,7 +113,8 @@ for run_no in range(1, runs + 1):
             # Sync Summary is logged at the end of the load (after writes, de-dup and post-sync SQL)
             "housekeeping_after_load_before_completed": None not in (started_line, summary_line, optimize_line, vacuum_line, completed_line)
                                                          and started_line < summary_line < optimize_line < vacuum_line < completed_line,
-            "clustering_matches_config": (mode == "none") or (mode == "auto" and auto) or
+            # D6: no expression ("none") means automatic clustering, like "_AUTO_"
+            "clustering_matches_config": (mode in ("none", "auto") and auto) or
                                          (mode == "columns" and not auto and [c.lower() for c in current_cols] == [c.lower() for c in columns]),
             "no_cluster_change_after_first_run": run_no == 1 or "CLUSTER BY" not in ops,
             "no_duplicate_loaded_keys": dup_keys in (None, 0),
