@@ -357,7 +357,8 @@ def _run(monkeypatch, tmp_path, tables, failing=(), housekeeping_ok=True, keys_c
 def _tables(*names):
     return [SimpleNamespace(source_system="s4p", source_schema="SAPHANADB", source_table=n.upper(),
                             target_catalog="c", target_schema="s", target_table=n, computed_column=None,
-                            audit_columns="[]", s3bucket_log_path=None) for n in names]
+                            audit_columns='[{"tgt_column": "zdtim_created_utc", "dml_action": "insert"}]',  # valid since 3.4
+                            s3bucket_log_path=None) for n in names]
 
 
 def test_4_3_housekeeping_runs_after_load_only_on_success(monkeypatch, tmp_path):

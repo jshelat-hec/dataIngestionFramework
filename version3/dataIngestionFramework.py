@@ -695,9 +695,13 @@ def check_and_create_target_table(dif_spark: SparkSession, jdbc_options: dict, d
             # Add column tags to target table
             add_target_table_column_tags(dif_spark, jdbc_options, df_tbl2sync, lg)
 
-            # Apply post-creation SQL if available
+            # Apply post-creation SQL if available. It is Databricks SQL, so it runs with spark.sql
+            # (empty JDBC options), not on the source system (fix plan 3.1).
             if (df_tbl2sync.post_creation_sql or "").strip():
-                exec_query(dif_spark, jdbc_options, df_tbl2sync.post_creation_sql, lg)
+                query_str = df_tbl2sync.post_creation_sql
+                if exec_query(dif_spark, {}, query_str, lg) is not None:
+                    log_message(lg, "info", f"post_creation_sql applied to {df_tbl2sync.target_catalog}."
+                                            f"{df_tbl2sync.target_schema}.{df_tbl2sync.target_table}: {query_str}")
 
             # Add computed columns, if any - add these first before adding audit columns
             add_additional_columns(dif_spark, df_tbl2sync, column_type='computed columns', lg=lg)
@@ -1461,8 +1465,10 @@ def load_data_from_source_system(dif_spark: SparkSession, jdbc_options: dict, df
 
         # add audit columns to target data frame
         step = "join audit columns"
+        # explicit schema: inference fails on keys that are null in every entry (fix plan 3.4)
         audit_cols = json.loads(df_tbl2sync.audit_columns)
-        df_audit = dif_spark.createDataFrame(audit_cols)
+        df_audit = dif_spark.createDataFrame([(a["tgt_column"], a["dml_action"]) for a in audit_cols],
+                                             "tgt_column string, dml_action string")
         df_tgt = (
             df_tgt
             .join(df_audit.select("tgt_column", "dml_action"),  # only include needed column(s)
@@ -1615,6 +1621,33 @@ def validate_source_system_table_data(json_str: str, lg: logging.Logger = None):
         else:
             print(f"Function: {function_name} Error: {err_text}")
         return err_text
+
+
+def validate_audit_columns(json_str: Optional[str]) -> str:
+    """
+    Check the source_system.audit_columns config value (fix plan 3.4). It must be a non-empty JSON list of
+    objects, and each object needs non-empty string values for "tgt_column" and "dml_action".
+    Args:
+        json_str (str): audit_columns config value
+    Returns:
+        str: "" when valid, otherwise a description of the problem
+    """
+    if json_str is None or not str(json_str).strip():
+        return "audit_columns is empty; at least one audit column is required"
+    try:
+        specs = json.loads(json_str)
+    except (json.JSONDecodeError, TypeError) as err_text:
+        return f"audit_columns is not valid JSON: {err_text}"
+    if not isinstance(specs, list) or not specs:
+        return "audit_columns must be a non-empty JSON list"
+    for position, spec in enumerate(specs, start=1):
+        if not isinstance(spec, dict):
+            return f"audit_columns entry {position} is not a JSON object"
+        for key in ("tgt_column", "dml_action"):
+            value = spec.get(key)
+            if not isinstance(value, str) or not value.strip():
+                return f"audit_columns entry {position} has no '{key}'"
+    return ""
 
 
 def vacuum_and_optimize(dif_spark, df_tbl2sync: Row, lg: logging.Logger = None, sync_rec: Optional[dict] = None) -> bool:
@@ -2125,8 +2158,14 @@ def sync_sap_data_to_raw(dif_spark, catalog_name, source_type, source_system, da
             print(f"{function_name}: Logging could not be set up for {fq_log_filename}.")
             return False
 
-        # Validate JSON fields (audit_columns, special_character_substitution)
-        for field_name in ['audit_columns', 'special_character_substitution']:
+        # Validate audit_columns once for the run (fix plan 3.4); every table needs it
+        audit_columns_error = validate_audit_columns(getattr(df_tbl2sync, "audit_columns", None))
+        if audit_columns_error:
+            lg.error(f"Invalid source_system.audit_columns for SourceSystem {source_system}: {audit_columns_error}. No tables were synced.")
+            return False
+
+        # Validate other JSON fields
+        for field_name in ['special_character_substitution']:
             json_data = getattr(df_tbl2sync, field_name, None)
             if json_data and validate_source_system_table_data(json_data, lg) != "":
                 lg.error(f"Invalid JSON in field: {field_name}")

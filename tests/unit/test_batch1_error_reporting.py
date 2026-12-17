@@ -113,7 +113,8 @@ def test_u5_create_target_table_returns_false_when_create_fails():
 def _tbl(name="t1", **extra):
     base = dict(source_system="s4p", source_schema="SAPHANADB", source_table=name.upper(),
                 target_catalog="c", target_schema="s", target_table=name, computed_column=None,
-                audit_columns="[]", s3bucket_log_path=None)
+                audit_columns='[{"tgt_column": "zdtim_created_utc", "dml_action": "insert"}]',  # valid since 3.4
+                s3bucket_log_path=None)
     base.update(extra)
     return SimpleNamespace(**base)
 
