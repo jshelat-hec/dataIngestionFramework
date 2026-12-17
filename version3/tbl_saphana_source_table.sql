@@ -14,7 +14,7 @@ CREATE TABLE bi_test.db_jobctl.saphana_source_table (
   post_creation_sql STRING COLLATE UTF8_BINARY COMMENT 'databricks sql statements to run after target_table is created',
   timestamp_adjustment_minutes INT COMMENT 'Use case: 1) a non-zero value in minutes - subtract minutes from timestamp value(s) to ensure data is not missed during an incremental refresh/data-sync',
   sync_order INT COMMENT 'integer value to define the order in which tables are refreshed/sync\'d. target_table(s) with Lower values are sync\'d first',
-  load_type STRING COLLATE UTF8_BINARY COMMENT 'Override the inferred load_type by specifying one of "wipeNload", "append", "merge-full", "merge-incremental"',
+  load_type STRING COLLATE UTF8_BINARY COMMENT 'Set to "wipeNload" to truncate and reload target_table on every sync; leave empty (NULL) to infer the load type (incremental when timestamp_expression or timestamp_query is set, otherwise wipeNload). Other values are ignored with a warning',
   data_sync_category STRING COLLATE UTF8_BINARY COMMENT 'label to group data sync operations on target_tables',
   data_sync_frequency STRING COLLATE UTF8_BINARY COMMENT 'label to identify the frequency of data sync operations - not enforced',
   post_sync_sql STRING COLLATE UTF8_BINARY,

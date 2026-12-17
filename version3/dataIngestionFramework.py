@@ -67,6 +67,53 @@ def log_message(lg: Optional[logging.Logger], level: str, message: str) -> None:
         print(message)
 
 
+def has_value(value) -> bool:
+    """
+    True when a config value is set: not NULL and not empty or blank (fix plan 5.1).
+    Args:
+        value: config value
+    Returns:
+        bool: True if the value is set
+    """
+    return value is not None and str(value).strip() != ""
+
+
+def is_incremental(df_tbl2sync: Row) -> bool:
+    """
+    A table is incremental when timestamp_expression or timestamp_query is set, and wipeNload when both are
+    NULL or empty (fix plan 5.1: one rule everywhere).
+    Args:
+        df_tbl2sync (Row): Row containing table synchronization metadata
+    Returns:
+        bool: True for an incremental table
+    """
+    return has_value(df_tbl2sync.timestamp_expression) or has_value(df_tbl2sync.timestamp_query)
+
+
+DEFAULT_BATCH_SIZE = 1000000    # used when batch_size is NULL or not positive (fix plan 5.4, owner 2026-12-17)
+
+
+def get_batch_size(df_tbl2sync: Row, lg: Optional[logging.Logger] = None) -> int:
+    """
+    Number of source rows read per batch: batch_size from the config, or DEFAULT_BATCH_SIZE when it is NULL or
+    not a positive number (fix plan 5.4).
+    Args:
+        df_tbl2sync (Row): Row containing table synchronization metadata
+        lg (logging.Logger): logging handle
+    Returns:
+        int: batch size
+    """
+    value = getattr(df_tbl2sync, "batch_size", None)
+    try:
+        size = int(value) if value is not None else 0
+    except (TypeError, ValueError):
+        size = 0
+    if size > 0:
+        return size
+    log_message(lg, "info", f"batch_size is '{value}' for {df_tbl2sync.target_table}; using {DEFAULT_BATCH_SIZE}.")
+    return DEFAULT_BATCH_SIZE
+
+
 def exec_query(dif_spark: SparkSession, jdbc_option: dict, query_str: str, lg: logging.Logger = None,
                raise_on_error: bool = False) -> Optional[DataFrame]:
     """
@@ -614,8 +661,12 @@ def add_additional_columns(dif_spark: SparkSession, df_tbl2sync: Row, column_typ
             tgt_column_default = col_spec.get("tgt_column_default")
 
             if tgt_column:
-                # Add the column
-                query_str = f"""ALTER TABLE {target_table_name} ADD COLUMN {tgt_column} {tgt_column_type} COMMENT "{tgt_column_comment}";"""
+                # Add the column; COMMENT only when a comment is configured (fix plan 5.7)
+                comment_clause = ""
+                if has_value(tgt_column_comment):
+                    comment_text = str(tgt_column_comment).replace("\\", "\\\\").replace('"', '\\"')
+                    comment_clause = f' COMMENT "{comment_text}"'
+                query_str = f"""ALTER TABLE {target_table_name} ADD COLUMN {tgt_column} {tgt_column_type}{comment_clause};"""
                 exec_query(dif_spark, {}, query_str, lg)
 
                 # Set nullability if specified
@@ -711,7 +762,7 @@ def check_and_create_target_table(dif_spark: SparkSession, jdbc_options: dict, d
 
             is_table_created = 'Yes'  # set table created
             # Create an empty timestamp record for target table
-            if df_tbl2sync.timestamp_expression or df_tbl2sync.timestamp_query:
+            if is_incremental(df_tbl2sync):
                 write_timestamp_value(dif_spark, df_tbl2sync, sync_rec, lg)
         else:
             is_table_created = 'Yes'        ## table exists
@@ -951,8 +1002,8 @@ def get_target_table_timestamp(dif_spark: SparkSession, df_tbl2sync: Row, sync_r
         bool: True if successful, False otherwise
     """
     try:
-        # If no timestamp expression and query, it's a wipeNload
-        if df_tbl2sync.timestamp_expression is None and df_tbl2sync.timestamp_query is None:
+        # No timestamp expression and no timestamp query (NULL or empty): wipeNload (fix plan 5.1)
+        if not is_incremental(df_tbl2sync):
             sync_rec['load_type'] = 'wipeNload'
             return True
 
@@ -966,31 +1017,11 @@ def get_target_table_timestamp(dif_spark: SparkSession, df_tbl2sync: Row, sync_r
 
         # Process timestamps and apply adjustments if needed
         for column_name in ["target_timestamp1", "target_timestamp2"]:
-            data_column = sync_rec.get(column_name)
-            if data_column is not None:
-                timestamp = data_column
-                # Apply timestamp adjustment if specified
-                if df_tbl2sync.timestamp_adjustment_minutes:
-                    # Handle date-only format (YYYYMMDD)
-                    if re.match(r'^\d{8}$', data_column):
-                        timestamp += '000000'  # Append zeros for time component
-
-                    # Adjust the timestamp
-                    adjusted_dt = datetime.strptime(timestamp, "%Y%m%d%H%M%S") - timedelta(
-                        minutes=abs(df_tbl2sync.timestamp_adjustment_minutes))
-                    adjusted_timestamp = adjusted_dt.strftime("%Y%m%d%H%M%S")
-
-                    # If original was date-only, truncate back
-                    if re.match(r'^\d{8}$', data_column):
-                        adjusted_data_column = adjusted_timestamp[:8]
-                    else:
-                        adjusted_data_column = adjusted_timestamp
-                else:
-                    adjusted_data_column = timestamp
+            timestamp = sync_rec.get(column_name)
+            if timestamp is not None and df_tbl2sync.timestamp_adjustment_minutes:
+                adjusted_data_column = adjust_timestamp_value(str(timestamp), df_tbl2sync.timestamp_adjustment_minutes)
             else:
-                # No timestamp available
-                timestamp = None
-                adjusted_data_column = None
+                adjusted_data_column = timestamp
 
             # Update data dictionary
             sync_rec[column_name] = timestamp
@@ -998,11 +1029,41 @@ def get_target_table_timestamp(dif_spark: SparkSession, df_tbl2sync: Row, sync_r
         return True
     except Exception as err_text:
         function_name = inspect.currentframe().f_code.co_name
-        if lg:
-            lg.error(f"Error in {function_name}: {err_text}")
-        else:
-            print(f"Error in {function_name}: {err_text}")
+        sync_rec['error'] = f"{function_name}: {err_text}"
+        log_message(lg, "error", f"Error in {function_name}: {err_text}")
         return False
+
+
+def adjust_timestamp_value(value: str, adjustment_minutes: int) -> str:
+    """
+    Move a stored timestamp back by abs(adjustment_minutes) and return it in the same format (fix plan 5.2).
+    Supported formats:
+      - YYYYMMDD (date only; the adjustment moves it to the previous day, owner decision 5.14)
+      - YYYYMMDDHHMMSS (SAP TIMESTAMP, DEC 15)
+      - YYYYMMDDHHMMSS.fffffff (SAP TIMESTAMPL, DEC 21,7); the fraction is kept
+      - YYYY-MM-DD HH:MM:SS[.ffffff] or with "T" (HANA TIMESTAMP as text); the fraction is kept
+    Args:
+        value (str): stored timestamp value
+        adjustment_minutes (int): minutes to subtract (sign is ignored)
+    Returns:
+        str: adjusted value in the same format
+    Raises:
+        ValueError: for any other format, with the supported formats in the message
+    """
+    text = value.strip()
+    delta = timedelta(minutes=abs(int(adjustment_minutes)))
+    if re.fullmatch(r"\d{8}", text):
+        return (datetime.strptime(text, "%Y%m%d") - delta).strftime("%Y%m%d")
+    match = re.fullmatch(r"(\d{14})(\.\d+)?", text)
+    if match:
+        adjusted = (datetime.strptime(match.group(1), "%Y%m%d%H%M%S") - delta).strftime("%Y%m%d%H%M%S")
+        return adjusted + (match.group(2) or "")
+    match = re.fullmatch(r"(\d{4}-\d{2}-\d{2})([ T])(\d{2}:\d{2}:\d{2})(\.\d+)?", text)
+    if match:
+        base = datetime.strptime(f"{match.group(1)} {match.group(3)}", "%Y-%m-%d %H:%M:%S") - delta
+        return base.strftime(f"%Y-%m-%d{match.group(2)}%H:%M:%S") + (match.group(4) or "")
+    raise ValueError(f"Unsupported timestamp format '{value}' for timestamp_adjustment_minutes. Supported: "
+                     f"YYYYMMDD, YYYYMMDDHHMMSS, YYYYMMDDHHMMSS.fffffff, YYYY-MM-DD HH:MM:SS[.ffffff]")
 
 
 def get_table_clustering(dif_spark: SparkSession, table_name: str, lg: Optional[logging.Logger] = None) -> Optional[Tuple[bool, List[str]]]:
@@ -1137,19 +1198,26 @@ def build_where_clause_for_sync(df_tbl2sync: Row, sync_rec: dict, lg: logging.Lo
         }
 
         # Append filter expression if available
-        if filter_expression:
+        if has_value(filter_expression):
             where_clause += f" and {filter_expression}"
 
-        # Handle timestamp expression for merge load types
-        if timestamp_expression and any(value is not None for value in tokens.values()):
-            # Replace tokens with actual timestamp values
-            for token, value in tokens.items():
-                if token in timestamp_expression and value is not None:
-                    timestamp_expression = timestamp_expression.replace(token, str(value))
-
-            # Append timestamp expression if it's still valid
-            if timestamp_expression:
+        # Timestamp filter for incremental loads. Every token used in the expression needs a stored value;
+        # if one is missing, the filter is skipped and all rows are read (as on the first sync), so no token is
+        # left in the SQL (fix plan 5.3). De-dup removes the older copies.
+        if has_value(timestamp_expression):
+            used = [token for token in tokens if token in timestamp_expression]
+            missing = [token for token in used if tokens[token] is None]
+            if not used:
+                # expression without tokens: applied once any timestamp is stored (unchanged behaviour)
+                if any(value is not None for value in tokens.values()):
+                    where_clause += f" AND {timestamp_expression}"
+            elif not missing:
+                for token in used:
+                    timestamp_expression = timestamp_expression.replace(token, str(tokens[token]))
                 where_clause += f" AND {timestamp_expression}"
+            elif missing and len(missing) < len(used):
+                log_message(lg, "warning", f"Timestamp filter skipped for {df_tbl2sync.target_table}: no stored value "
+                                           f"for {', '.join(missing)}; reading all rows.")
         return where_clause
     except Exception as err_text:
         function_name = inspect.currentframe().f_code.co_name
@@ -1245,6 +1313,82 @@ def get_operation_metrics_on_target_table(dif_spark: SparkSession, target_table_
         return {}
 
 
+# Delta operations a post_sync_sql statement can produce on the target table (fix plan 5.6).
+# INSERT INTO and INSERT OVERWRITE are recorded as WRITE.
+POST_SYNC_SQL_OPERATIONS = ["WRITE", "UPDATE", "DELETE", "MERGE"]
+
+
+def get_latest_table_version(dif_spark: SparkSession, target_table_name: str, lg: logging.Logger = None) -> Optional[int]:
+    """
+    Latest commit version of a Delta table.
+    Args:
+        dif_spark (SparkSession): Active Spark session
+        target_table_name (str): Name of the Delta table
+        lg (logging.Logger): log file handle
+    Returns:
+        Optional[int]: version, or None if it could not be read
+    """
+    try:
+        row = DeltaTable.forName(dif_spark, target_table_name).history(1).select("version").first()
+        return int(row["version"]) if row is not None else None
+    except Exception as err_text:
+        log_message(lg, "warning", f"Function: get_latest_table_version Table: {target_table_name} Error: {err_text}")
+        return None
+
+
+def get_latest_table_operation(dif_spark: SparkSession, target_table_name: str, operations: List[str],
+                               after_version: Optional[int] = None, lg: logging.Logger = None) -> Optional[dict]:
+    """
+    Newest commit among the last OPERATION_METRICS_HISTORY_LIMIT history entries whose operation is in
+    operations and, when after_version is set, whose version is greater than after_version.
+    Args:
+        dif_spark (SparkSession): Active Spark session
+        target_table_name (str): Name of the Delta table
+        operations (List[str]): operation names, e.g. ["UPDATE", "DELETE"]
+        after_version (int): only commits after this version; None for no limit
+        lg (logging.Logger): log file handle
+    Returns:
+        Optional[dict]: {"version", "operation", "operationMetrics"}, or None if no commit matched
+    """
+    try:
+        names = ", ".join(f"'{op}'" for op in operations)
+        history = DeltaTable.forName(dif_spark, target_table_name).history(OPERATION_METRICS_HISTORY_LIMIT) \
+            .filter(f"operation IN ({names})")
+        if after_version is not None:
+            history = history.filter(f"version > {int(after_version)}")
+        row = history.orderBy("version", ascending=False).select("version", "operation", "operationMetrics").first()
+        if row is None:
+            return None
+        return {"version": row["version"], "operation": row["operation"], "operationMetrics": row["operationMetrics"]}
+    except Exception as err_text:
+        log_message(lg, "warning", f"Function: get_latest_table_operation Table: {target_table_name} Error: {err_text}")
+        return None
+
+
+def operation_row_count(operation: str, metrics: dict) -> Optional[int]:
+    """
+    Rows affected by a Delta operation, from its operation metrics (fix plan 5.6).
+    Args:
+        operation (str): WRITE, UPDATE, DELETE or MERGE
+        metrics (dict): operationMetrics of the commit
+    Returns:
+        Optional[int]: rows written, updated, deleted, or inserted+updated+deleted for MERGE; None if unknown
+    """
+    def metric(name):
+        value = (metrics or {}).get(name)
+        return int(value) if value is not None and str(value).strip() != "" else None
+    if operation == "WRITE":
+        return metric("numOutputRows")
+    if operation == "UPDATE":
+        return metric("numUpdatedRows")
+    if operation == "DELETE":
+        return metric("numDeletedRows")
+    if operation == "MERGE":
+        parts = [metric(n) for n in ("numTargetRowsInserted", "numTargetRowsUpdated", "numTargetRowsDeleted")]
+        return sum(p for p in parts if p is not None) if any(p is not None for p in parts) else None
+    return None
+
+
 # def build_select_list_for_sync(df_column_map: DataFrame) -> str:
 #     """
 #     Builds a SELECT list combining main and computed columns for SQL queries.
@@ -1297,16 +1441,26 @@ def run_post_sync_sql(dif_spark: SparkSession, df_tbl2sync: Row, lg: logging.Log
     ## run post sync sql if any
     target_table_name = f"{df_tbl2sync.target_catalog}.{df_tbl2sync.target_schema}.{df_tbl2sync.target_table}"
     try:
-        if df_tbl2sync.post_sync_sql:
-            start_datetime = datetime.now().isoformat()
-            exec_query(dif_spark, {}, df_tbl2sync.post_sync_sql, lg)
-            operation_metrics = get_operation_metrics_on_target_table(dif_spark, target_table_name, None, lg)
-            if operation_metrics:
-                post_sync_sql_metrics = operation_metrics.copy()
+        if has_value(df_tbl2sync.post_sync_sql):
+            # Metrics come from the target table's first commit after this version (fix plan 5.6), so an
+            # earlier de-dup DELETE or batch WRITE is never reported as the post-sync SQL's work.
+            version_before = get_latest_table_version(dif_spark, target_table_name, lg)
+            start_datetime = datetime.now()
+            if exec_query(dif_spark, {}, df_tbl2sync.post_sync_sql, lg) is None:
+                return False
+            log_message(lg, "info", f"Post-sync SQL for {target_table_name} completed: post_sync_sql_time_in_minutes "
+                                    f"{round((datetime.now() - start_datetime).total_seconds() / 60, 2)}")
+            operation = get_latest_table_operation(dif_spark, target_table_name, POST_SYNC_SQL_OPERATIONS,
+                                                   version_before, lg)
+            if operation:
+                post_sync_sql_metrics = dict(operation["operationMetrics"] or {})
+                post_sync_sql_metrics["operation"] = operation["operation"]
+                post_sync_sql_metrics["rows"] = operation_row_count(operation["operation"], post_sync_sql_metrics)
                 post_sync_sql_metrics["target_object_name"] = target_table_name  ## to help parse the log
-                post_sync_sql_metrics_str = json.dumps(post_sync_sql_metrics, indent=4, sort_keys=True)
-                log_message(lg, "info", f"Post-sync SQL for {target_table_name} completed: post_sync_sql_time_in_minutes {round((datetime.now() - datetime.fromisoformat(start_datetime)).total_seconds() / 60, 2)}")
-                log_message(lg, "info", f"Post-sync SQL Metrics: {post_sync_sql_metrics_str}")
+                log_message(lg, "info", f"Post-sync SQL Metrics: {json.dumps(post_sync_sql_metrics, indent=4, sort_keys=True)}")
+            else:
+                log_message(lg, "info", f"Post-sync SQL for {target_table_name}: no {'/'.join(POST_SYNC_SQL_OPERATIONS)} "
+                                        f"commit on the target table.")
         return True
     except Exception as err_text:
         function_name = inspect.currentframe().f_code.co_name
@@ -1347,8 +1501,14 @@ def sync_table_data(dif_spark: SparkSession, jdbc_options: dict, df_tbl2sync: Ro
         pk_key_columns = get_src_pkey_columns_as_list(df_column_map, "src", "asc", '"', "No")
         order_by_clause = f"order by {pk_key_columns}" if len(pk_key_columns) != 0 else ""
 
-        ## override load_type if specified
-        sync_rec['load_type'] = df_tbl2sync.load_type if df_tbl2sync.load_type == 'wipeNload' else sync_rec['load_type']
+        ## override load_type if specified; only 'wipeNload' is supported (fix plan 5.5)
+        if df_tbl2sync.load_type == 'wipeNload':
+            sync_rec['load_type'] = 'wipeNload'
+        elif has_value(df_tbl2sync.load_type):
+            log_message(lg, "warning", f"load_type '{df_tbl2sync.load_type}' for {target_table_name} is not supported "
+                                       f"and is ignored; the load type is '{sync_rec['load_type']}'. "
+                                       f"Set load_type to 'wipeNload' or leave it empty.")
+        batch_size = get_batch_size(df_tbl2sync, lg)
 
         ## get record count from source table
         step = "count source rows"
@@ -1375,9 +1535,9 @@ def sync_table_data(dif_spark: SparkSession, jdbc_options: dict, df_tbl2sync: Ro
             exec_query(dif_spark, {}, trunc_query, lg, raise_on_error=True)
 
         ## start read loop
-        read_count = df_tbl2sync.batch_size
-        while read_count == df_tbl2sync.batch_size and sync_rec['load_type'] in ('wipeNload', 'append'):
-            limit_clause = f'limit {df_tbl2sync.batch_size} offset {offset_value} '
+        read_count = batch_size
+        while read_count == batch_size and sync_rec['load_type'] in ('wipeNload', 'append'):
+            limit_clause = f'limit {batch_size} offset {offset_value} '
             read_query = f'select {select_column_list} from {df_tbl2sync.source_schema}."{df_tbl2sync.source_table}" as src ' + \
                          f'{where_clause} ' + \
                          f'{order_by_clause} ' + \
@@ -1412,7 +1572,7 @@ def sync_table_data(dif_spark: SparkSession, jdbc_options: dict, df_tbl2sync: Ro
 
                 batch_duration_in_minutes = round((datetime.fromisoformat(write_end_time) - datetime.fromisoformat(read_start_time)).total_seconds() / 60, 2)
 
-                log_record = f"\nSource Object Name: {sync_rec['source_object_name']}\nTarget Object Name: {sync_rec['target_object_name']}\nLoad Type: {sync_rec['load_type']}\nFilter Expression: {sync_rec['filter_expression']}\nTimestamp Adjustment in Minutes: {df_tbl2sync.timestamp_adjustment_minutes}\nDeltaTable Timestamp1: {sync_rec['target_timestamp1']}\nAdjusted DeltaTable Timestamp1: {sync_rec['adjusted_target_timestamp1']}\nDeltaTable Timestamp2: {sync_rec['target_timestamp2']}\nAdjusted DeltaTable Timestamp2: {sync_rec['adjusted_target_timestamp2']}\nBatch Size: {df_tbl2sync.batch_size}\nOffset Value: {offset_value}\nRead Start: {read_start_time}\nWrite End: {write_end_time}\nDuration in Minutes: {batch_duration_in_minutes}\nRecords Read: {read_count}\nOperation Metrics: " + json.dumps(operation_metrics, indent=4, sort_keys=True)
+                log_record = f"\nSource Object Name: {sync_rec['source_object_name']}\nTarget Object Name: {sync_rec['target_object_name']}\nLoad Type: {sync_rec['load_type']}\nFilter Expression: {sync_rec['filter_expression']}\nTimestamp Adjustment in Minutes: {df_tbl2sync.timestamp_adjustment_minutes}\nDeltaTable Timestamp1: {sync_rec['target_timestamp1']}\nAdjusted DeltaTable Timestamp1: {sync_rec['adjusted_target_timestamp1']}\nDeltaTable Timestamp2: {sync_rec['target_timestamp2']}\nAdjusted DeltaTable Timestamp2: {sync_rec['adjusted_target_timestamp2']}\nBatch Size: {batch_size}\nOffset Value: {offset_value}\nRead Start: {read_start_time}\nWrite End: {write_end_time}\nDuration in Minutes: {batch_duration_in_minutes}\nRecords Read: {read_count}\nOperation Metrics: " + json.dumps(operation_metrics, indent=4, sort_keys=True)
                 log_message(lg, "info", log_record)
                 offset_value += read_count
 
@@ -1489,7 +1649,7 @@ def load_data_from_source_system(dif_spark: SparkSession, jdbc_options: dict, df
 
         ## read current timestamps from source system
         step = "read source timestamps"
-        if df_tbl2sync.timestamp_query:
+        if has_value(df_tbl2sync.timestamp_query):
             if not get_source_table_timestamp(dif_spark, jdbc_options, df_tbl2sync, sync_rec, lg):
                 return False
 
@@ -1500,7 +1660,7 @@ def load_data_from_source_system(dif_spark: SparkSession, jdbc_options: dict, df
 
         ## update timestamps
         step = "write timestamps"
-        if df_tbl2sync.timestamp_expression is not None or df_tbl2sync.timestamp_query is not None:
+        if is_incremental(df_tbl2sync):
             if not write_timestamp_value(dif_spark, df_tbl2sync, sync_rec, lg):
                 return False
 
@@ -1512,7 +1672,7 @@ def load_data_from_source_system(dif_spark: SparkSession, jdbc_options: dict, df
             return False
 
         step = "post-sync sql"
-        if df_tbl2sync.post_sync_sql:
+        if has_value(df_tbl2sync.post_sync_sql):
             run_post_sync_sql(dif_spark, df_tbl2sync, lg)
 
         ## get record count from target table
@@ -2018,7 +2178,9 @@ def parse_sync_log_segment(segment: str, log_regex_pattern: dict) -> dict:
     # Post-sync SQL Metrics
     post_sync = extract_json_after(segment, "Post-sync SQL Metrics:")
     if post_sync:
-        row["Post-sync SQL Rows"] = post_sync.get("numDeletedRows")
+        # "rows" matches the operation (fix plan 5.6); older logs only have numDeletedRows
+        row["Post-sync SQL Operation"] = post_sync.get("operation")
+        row["Post-sync SQL Rows"] = post_sync.get("rows", post_sync.get("numDeletedRows"))
 
     return row
 
@@ -2033,11 +2195,12 @@ def format_sync_log_metrics_df(df: pd.DataFrame) -> pd.DataFrame:
     """
     number_cols = [
         "Records Read", "Records Inserted", "Records Updated",
-        "Records Deleted", "Deduplicated Rows", "Source Table Record Count", "Target Table Record Count"
+        "Records Deleted", "Deduplicated Rows", "Source Table Record Count", "Target Table Record Count",
+        "Post-sync SQL Rows"
     ]
     time_cols = [
         "Sync Time (min)", "Dedup Time (min)",
-        "Optimize Time (min)", "Vacuum Time (min)"
+        "Optimize Time (min)", "Vacuum Time (min)", "Post-sync SQL Time (min)"    # post-sync: fix plan 5.8
     ]
 
     for col in number_cols:
