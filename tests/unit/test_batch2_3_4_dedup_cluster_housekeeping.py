@@ -110,6 +110,14 @@ def test_3_2_columns_match_case_insensitive_makes_no_change():
     assert _alters(spark) == []
 
 
+def test_3_2_quoted_names_from_describe_detail_match_config():
+    # Dev run 827542081974558: DESCRIBE DETAIL returns ["MANDT","`/PRA/DOC_NO`"] for a special-character column
+    spark = _FakeSpark(_detail("false", ["MANDT", "`/PRA/DOC_NO`"]))
+    assert dif.get_table_clustering(spark, "c.s.t1") == (False, ["MANDT", "/PRA/DOC_NO"])
+    assert dif.sync_liquid_cluster(spark, _tbl(liquid_cluster_expression="MANDT, /PRA/DOC_NO"), None, None) is True
+    assert _alters(spark) == []
+
+
 def test_3_2_columns_when_table_is_auto_alters():
     spark = _FakeSpark(_detail(True, []))
     assert dif.sync_liquid_cluster(spark, _tbl(liquid_cluster_expression="MANDT"), None, None) is True

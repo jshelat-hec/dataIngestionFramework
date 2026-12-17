@@ -1024,7 +1024,14 @@ def get_table_clustering(dif_spark: SparkSession, table_name: str, lg: Optional[
             columns = json.loads(columns)
         except json.JSONDecodeError:
             columns = [c.strip() for c in columns.strip("[]").replace('"', "").split(",") if c.strip()]
-    return cluster_by_auto, [str(c) for c in columns]
+
+    def unquote(name: str) -> str:
+        # DESCRIBE DETAIL quotes names with special characters, e.g. "`/PRA/DOC_NO`"
+        name = str(name).strip()
+        if len(name) >= 2 and name.startswith("`") and name.endswith("`"):
+            name = name[1:-1].replace("``", "`")
+        return name
+    return cluster_by_auto, [unquote(c) for c in columns]
 
 
 def parse_liquid_cluster_expression(liquid_cluster_expression: Optional[str]) -> Tuple[str, List[str]]:
