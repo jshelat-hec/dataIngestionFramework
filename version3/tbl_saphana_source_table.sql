@@ -17,8 +17,8 @@ CREATE TABLE bi_test.db_jobctl.saphana_source_table (
   load_type STRING COLLATE UTF8_BINARY COMMENT 'Set to "wipeNload" to truncate and reload target_table on every sync; leave empty (NULL) to infer the load type (incremental when timestamp_expression or timestamp_query is set, otherwise wipeNload). Other values are ignored with a warning',
   data_sync_category STRING COLLATE UTF8_BINARY COMMENT 'label to group data sync operations on target_tables',
   data_sync_frequency STRING COLLATE UTF8_BINARY COMMENT 'label to identify the frequency of data sync operations - not enforced',
-  post_sync_sql STRING COLLATE UTF8_BINARY,
-  exclude_deletions BOOLEAN)
+  post_sync_sql STRING COLLATE UTF8_BINARY COMMENT 'one databricks sql statement to run after each successful sync of target_table (after de-duplication); its row count is reported when it changes target_table. A failure is logged and does not fail the sync',
+  exclude_deletions BOOLEAN COMMENT 'when "true" the table is excluded from source-deletion handling (version 2 draft deletion process); not read by version 3')
 USING delta
 TBLPROPERTIES (
   'delta.checkpoint.writeStatsAsJson' = 'false',

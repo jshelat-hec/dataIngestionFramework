@@ -115,7 +115,7 @@ def get_batch_size(df_tbl2sync: Row, lg: Optional[logging.Logger] = None) -> int
 
 
 def exec_query(dif_spark: SparkSession, jdbc_option: dict, query_str: str, lg: logging.Logger = None,
-               raise_on_error: bool = False) -> Optional[DataFrame]:
+               raise_on_error: bool = False, args: Optional[dict] = None) -> Optional[DataFrame]:
     """
     Run a query with spark.sql (jdbc_option empty) or over JDBC (jdbc_option set).
     Args:
@@ -124,12 +124,15 @@ def exec_query(dif_spark: SparkSession, jdbc_option: dict, query_str: str, lg: l
         query_str (str): query to run
         lg (logging.Logger): logging handle
         raise_on_error (bool): when True, log the error and re-raise it; when False, log it and return None
+        args (dict): values for named parameter markers (:name) in query_str; spark.sql only (fix plan 5.10)
     Returns:
         Optional[DataFrame]: result DataFrame, or None on error when raise_on_error is False
     """
     try:
         if jdbc_option:
             df = dif_spark.read.format("jdbc").options(**jdbc_option).option("query", query_str).load()
+        elif args:
+            df = dif_spark.sql(query_str, args=args)
         else:
             df = dif_spark.sql(query_str)
         return df
@@ -142,10 +145,49 @@ def exec_query(dif_spark: SparkSession, jdbc_option: dict, query_str: str, lg: l
         return None
 
 
+# Allowed run parameter (widget) values (fix plan 5.10). catalog_name and source_type become part of table names,
+# so they are limited to plain identifiers. source_system is also used in the secret scope and log file names.
+# Category and frequency are LIKE patterns, so % and _ are allowed; spaces and hyphens are allowed in labels.
+RUN_PARAMETER_PATTERNS = {
+    "catalog_name": (r"[A-Za-z0-9_]+\.[A-Za-z0-9_]+", "catalog.schema, letters, digits and _ only"),
+    "source_type": (r"[A-Za-z0-9_]+", "letters, digits and _ only"),
+    "source_system": (r"[A-Za-z0-9_-]+", "letters, digits, _ and - only"),
+    "data_sync_category": (r"[A-Za-z0-9_% -]+", "letters, digits, spaces, _, -, and the LIKE wildcards % and _ only"),
+    "data_sync_frequency": (r"[A-Za-z0-9_% -]+", "letters, digits, spaces, _, -, and the LIKE wildcards % and _ only"),
+}
+
+
+def validate_run_parameters(catalog_name, source_type, source_system, data_sync_category, data_sync_frequency) -> str:
+    """
+    Check the run parameters (notebook widgets) before they are used in SQL, secret scope or file names
+    (fix plan 5.10).
+    Args:
+        catalog_name (str): config catalog and schema, e.g. bi_test.db_jobctl
+        source_type (str): e.g. saphana
+        source_system (str): e.g. s4p
+        data_sync_category (str): LIKE pattern, e.g. MISC or %
+        data_sync_frequency (str): LIKE pattern, e.g. IntraDaily or %
+    Returns:
+        str: "" when all values are valid, otherwise a message naming each invalid parameter
+    """
+    values = {"catalog_name": catalog_name, "source_type": source_type, "source_system": source_system,
+              "data_sync_category": data_sync_category, "data_sync_frequency": data_sync_frequency}
+    problems = []
+    for name, value in values.items():
+        pattern, rule = RUN_PARAMETER_PATTERNS[name]
+        if not isinstance(value, str) or not value.strip():
+            problems.append(f"{name} is missing or empty")
+        elif not re.fullmatch(pattern, value):
+            problems.append(f"{name} '{value}' is not valid ({rule})")
+    return "; ".join(problems)
+
+
 def source_system_init(dif_spark: SparkSession, dif_config_catalog_schema: str, source_type: str, source_system: str,
                        data_sync_category: str, data_sync_frequency: str) -> list[Row]:
     """
     Retrieve configuration details for a source system from the metadata catalog.
+    The parameters are validated first (fix plan 5.10). catalog and source_type form the table names; the
+    other values are bound as named parameters, not formatted into the SQL text.
     Args:
         dif_spark (SparkSession): Active Spark session
         dif_config_catalog_schema (str): Data ingestion framework's config catalog and schema. e.g., dev_data_ingestion_framework.config
@@ -154,11 +196,19 @@ def source_system_init(dif_spark: SparkSession, dif_config_catalog_schema: str, 
         data_sync_category (str): Sync category filter
         data_sync_frequency (str): Sync frequency filter
     Returns:
-        Optional[List[Row]]: List of Rows if data exists, otherwise None
+        List[Row]: config rows, or an empty list when a parameter is invalid or the query fails
     """
-    query_str = f"""select s.source_type, s.target_catalog, s.target_schema, s.audit_columns, s.s3bucket_log_path, s.source_table_metadata_query, s.source_table_comment_query, s.source_table_column_comment_query, s.target_table_metadata_query, s.target_table_exists_query, s.target_table_pkey_exists_query, s.dif_timestamps_catalog_schema, s.dif_logs_catalog_schema, t.* from {dif_config_catalog_schema}.{source_type}_source_table as t inner join {dif_config_catalog_schema}.source_system as s on t.source_system = s.source_system where s.source_type = '{source_type}' and s.source_system = '{source_system}' and  ifnull(t.data_sync_category, '%') like '{data_sync_category}' and ifnull(t.data_sync_frequency, '%') like '{data_sync_frequency}' and t.suspend_sync = false order by t.sync_order, t.target_table"""
+    function_name = inspect.currentframe().f_code.co_name
+    parameter_error = validate_run_parameters(dif_config_catalog_schema, source_type, source_system,
+                                              data_sync_category, data_sync_frequency)
+    if parameter_error:
+        print(f"Function: {function_name}: Invalid run parameter(s): {parameter_error}")
+        return []
+    query_str = f"""select s.source_type, s.target_catalog, s.target_schema, s.audit_columns, s.s3bucket_log_path, s.source_table_metadata_query, s.source_table_comment_query, s.source_table_column_comment_query, s.target_table_metadata_query, s.target_table_exists_query, s.target_table_pkey_exists_query, s.dif_timestamps_catalog_schema, s.dif_logs_catalog_schema, t.* from {dif_config_catalog_schema}.{source_type}_source_table as t inner join {dif_config_catalog_schema}.source_system as s on t.source_system = s.source_system where s.source_type = :source_type and s.source_system = :source_system and  ifnull(t.data_sync_category, '%') like :data_sync_category and ifnull(t.data_sync_frequency, '%') like :data_sync_frequency and t.suspend_sync = false order by t.sync_order, t.target_table"""
+    args = {"source_type": source_type, "source_system": source_system,
+            "data_sync_category": data_sync_category, "data_sync_frequency": data_sync_frequency}
     try:
-        df = exec_query(dif_spark, {}, query_str, None)
+        df = exec_query(dif_spark, {}, query_str, None, args=args)
         return df.collect() if df else []
     except Exception as err_text:
         function_name = inspect.currentframe().f_code.co_name
@@ -1810,6 +1860,25 @@ def validate_audit_columns(json_str: Optional[str]) -> str:
     return ""
 
 
+def find_duplicate_target_tables(config_rows: List[Row]) -> List[str]:
+    """
+    Target tables that more than one selected config row would load (fix plan 5.13). Names are compared
+    case-insensitively, as Unity Catalog does.
+    Args:
+        config_rows (List[Row]): rows returned by source_system_init
+    Returns:
+        List[str]: duplicate target table names (catalog.schema.table) in config order, each with its row count,
+                   e.g. ["bi_test.db_jobctl.tj30 (2 rows)"]; empty when there are none
+    """
+    counts, names = {}, {}
+    for row in config_rows:
+        name = f"{row.target_catalog}.{row.target_schema}.{row.target_table}"
+        key = name.lower()
+        counts[key] = counts.get(key, 0) + 1
+        names.setdefault(key, name)
+    return [f"{names[key]} ({count} rows)" for key, count in counts.items() if count > 1]
+
+
 def vacuum_and_optimize(dif_spark, df_tbl2sync: Row, lg: logging.Logger = None, sync_rec: Optional[dict] = None) -> bool:
     """
     Executes housekeeping tasks (OPTIMIZE and VACUUM) on the specified table.
@@ -1873,7 +1942,7 @@ def get_insert_timestamp_column(df_column_map: DataFrame, quote_char: str = '`')
 
 def get_tgt_pkey_column_names(df_column_map: DataFrame) -> List[str]:
     """
-    Target primary key column names in key order (same filter as get_tgt_pkey_columns_as_list).
+    Target primary key column names in key order (target primary key columns that also exist in the source).
     Args:
         df_column_map (DataFrame): DataFrame containing column mapping information.
     Returns:
@@ -2254,22 +2323,6 @@ def upload_logfile_to_s3(logfilename: str, s3bucket: str, s3filepath_name: str):
         print(f"Error uploading log to S3: {err_text}")
 
 
-def download_logfile_from_s3(logfilename: str, s3bucket: str, s3filepath_name: str):
-    """
-    Download the log file from an S3 bucket.
-    Args:
-        logfilename (str): Full path and name of log file to upload
-        s3bucket (str): S3 bucket name
-        s3filepath_name (str): name of file in S3 bucket
-    """
-    try:
-        s3_client = boto3.client('s3')
-        s3_client.download_file(s3bucket, s3filepath_name, logfilename)
-        print(f"File downloaded to {logfilename}")
-    except Exception as err_text:
-        print(f"Error uploading log to S3: {err_text}")
-
-
 def sync_sap_data_to_raw(dif_spark, catalog_name, source_type, source_system, data_sync_category, data_sync_frequency):
     """
     Synchronizes SAP data to raw storage.
@@ -2299,6 +2352,14 @@ def sync_sap_data_to_raw(dif_spark, catalog_name, source_type, source_system, da
     s3logfilename = f"{source_type}_{source_system}/{log_filename}"
 
     try:
+        # Check the run parameters before they are used in the secret scope, SQL or file names (fix plan 5.10)
+        parameter_error = validate_run_parameters(catalog_name, source_type, source_system, data_sync_category,
+                                                  data_sync_frequency)
+        if parameter_error:
+            function_name = inspect.currentframe().f_code.co_name
+            print(f"{function_name}: Invalid run parameter(s): {parameter_error}. No tables were synced.")
+            return False
+
         # Get JDBC options for the source system
         jdbc_options = get_source_system_option(scope_name)
 
@@ -2325,6 +2386,13 @@ def sync_sap_data_to_raw(dif_spark, catalog_name, source_type, source_system, da
         audit_columns_error = validate_audit_columns(getattr(df_tbl2sync, "audit_columns", None))
         if audit_columns_error:
             lg.error(f"Invalid source_system.audit_columns for SourceSystem {source_system}: {audit_columns_error}. No tables were synced.")
+            return False
+
+        # Two selected config rows must not load the same target table (fix plan 5.13, owner 2026-12-17)
+        duplicate_targets = find_duplicate_target_tables(df_sync_collection)
+        if duplicate_targets:
+            lg.error(f"Duplicate config rows: more than one row in {catalog_name}.{source_type}_source_table loads "
+                     f"{', '.join(duplicate_targets)}. Fix the config; no tables were synced.")
             return False
 
         # Validate other JSON fields
@@ -2421,22 +2489,6 @@ def get_src_pkey_columns_as_list(df_column_map: DataFrame, prefix: str, default_
     src_pk_columns = build_column_clause(df_column_map, "src_pk_column_name", None, filter_condition, col_to_order, default_order, prefix, "", quote_char, aliasing)
     return src_pk_columns if src_pk_columns else ""
 
-def get_src_nonkey_columns_as_list(df_column_map: DataFrame, prefix: str, default_order: str = "asc", quote_char: str = '"', aliasing: str = "No"):
-    """
-    Args:
-        df_column_map (DataFrame): DataFrame containing column mapping information.
-        prefix (str): column prefix, if any
-        default_order: sort order
-        quote_char: character used to quote column names
-        aliasing: alias column names (Yes/No)
-    Returns:
-        str: a comma separated list of column names
-    """
-    filter_condition = func.col("src_column_name").isNotNull() & func.col("tgt_column_name").isNotNull() & func.col("src_pk_column_name").isNull() & func.col("src_column_expression").isNull()
-    col_to_order = "src_column_position"
-    src_nonkey_columns = build_column_clause(df_column_map, "src_column_name", None, filter_condition, col_to_order, default_order, prefix, "", quote_char, aliasing)
-    return src_nonkey_columns if src_nonkey_columns else ""
-
 def get_src_additional_columns_as_list(df_column_map: DataFrame, prefix: str = "", default_order: str = "asc", quote_char: str = '"', aliasing: str = "No"):
     """
     Args:
@@ -2452,205 +2504,3 @@ def get_src_additional_columns_as_list(df_column_map: DataFrame, prefix: str = "
     col_to_order = "src_column_position"
     computed_columns = build_column_clause(df_column_map, "src_column_expression", None, filter_condition, col_to_order, default_order, prefix, "", quote_char, aliasing)
     return computed_columns if computed_columns else ""
-
-def get_tgt_columns_as_list(df_column_map: DataFrame, prefix: str, default_order: str = "asc", quote_char: str = "`", aliasing: str = "No"):
-    """
-    Args:
-        df_column_map (DataFrame): DataFrame containing column mapping information.
-        prefix (str): column prefix, if any
-        default_order: sort order
-        quote_char: character used to quote column names
-        aliasing: alias column names (Yes/No)
-    Returns:
-        str: a comma separated list of column names
-    """
-    filter_condition = func.col("src_column_name").isNotNull() & func.col("tgt_column_name").isNotNull() & func.col("src_column_expression").isNull() & func.col("dml_action").isNull()
-    col_to_order = "tgt_column_position"
-    tgt_columns = build_column_clause(df_column_map, None, "tgt_column_name", filter_condition, col_to_order, default_order, "", prefix, quote_char, aliasing)
-    return tgt_columns if tgt_columns else ""
-
-def get_tgt_pkey_columns_as_list(df_column_map: DataFrame, prefix: str, default_order: str = "asc", quote_char: str = '`', aliasing: str = "No"):
-    """
-    Args:
-        df_column_map (DataFrame): DataFrame containing column mapping information.
-        prefix (str): column prefix, if any
-        default_order: sort order
-        quote_char: character used to quote column names
-        aliasing: alias column names (Yes/No)
-    Returns:
-        str: a comma separated list of column names
-    """
-    filter_condition = func.col("src_column_name").isNotNull() & func.col("tgt_pk_column_name").isNotNull()
-    col_to_order = "tgt_pk_column_position"
-    tgt_pk_columns = build_column_clause(df_column_map, None, "tgt_pk_column_name", filter_condition, col_to_order, default_order, "", prefix, quote_char, aliasing)
-    return tgt_pk_columns if tgt_pk_columns else ""
-
-def get_tgt_nonkey_columns_as_list(df_column_map: DataFrame, prefix: str, default_order: str = "asc", quote_char: str = '`', aliasing: str = "No"):
-    """
-    Args:
-        df_column_map (DataFrame): DataFrame containing column mapping information.
-        prefix (str): column prefix, if any
-        default_order: sort order
-        quote_char: character used to quote column names
-        aliasing: alias column names (Yes/No)
-    Returns:
-        str: a comma separated list of column names
-    """
-    filter_condition = func.col("src_column_name").isNotNull() & func.col("tgt_column_name").isNotNull() & func.col("tgt_pk_column_name").isNull() & func.col("src_column_expression").isNull() & func.col("dml_action").isNull()
-    order_by = "tgt_column_position"
-    src_nonkey_columns = build_column_clause(df_column_map, None, "tgt_column_name", filter_condition, order_by, default_order, prefix, "", quote_char, aliasing)
-    return src_nonkey_columns if src_nonkey_columns else ""
-
-def get_tgt_additional_columns_as_list(df_column_map: DataFrame, default_order: str = "asc", prefix: str = "", quote_char: str = '`', aliasing: str = "No"):
-    """
-    Args:
-        df_column_map (DataFrame): DataFrame containing column mapping information.
-        prefix (str): column prefix, if any
-        default_order: sort order
-        quote_char: character used to quote column names
-        aliasing: alias column names (Yes/No)
-    Returns:
-        str: a comma separated list of column names
-    """
-    filter_condition = func.col("src_column_name").isNotNull() & func.col("tgt_column_name").isNotNull() & func.col("src_column_expression").isNotNull()
-    col_to_order = "tgt_column_position"
-    computed_columns = build_column_clause(df_column_map, None, "tgt_column_name", filter_condition, col_to_order, default_order, "", prefix, quote_char, aliasing)
-    return computed_columns if computed_columns else ""
-
-def get_audit_columns_as_list(df_column_map: DataFrame, prefix: str, default_order: str = "asc", dml_op: str = "insert,update", quote_char: str = '`', aliasing: str = "No"):
-    """
-    Args:
-        df_column_map (DataFrame): DataFrame containing column mapping information.
-        prefix (str): column prefix, if any
-        default_order: sort order
-        dml_op (str): dml operator
-        quote_char (str): character used to quote column names
-        aliasing (str): alias column names (Yes/No)
-    Returns:
-        str: a comma separated list of column names
-    """
-    dml_op = dml_op.lower()
-    if not any(op in dml_op for op in ["insert", "update"]):
-       return ""
-    dml_ops = [op.strip() for op in dml_op.split(",") if op.strip()]
-    dml_op = "|".join([fr"\b{op}\b" for op in dml_ops])
-    filter_by = func.col("src_column_name").isNull() & func.col("tgt_column_name").isNotNull() & (func.col("dml_action").rlike(rf"\b{dml_op}\b")) # audit columns
-    col_to_order = "tgt_column_position"
-    audit_cols = build_column_clause(df_column_map, None, "tgt_column_name", filter_by, col_to_order, default_order, quote_char, prefix, quote_char, aliasing)
-    return audit_cols if audit_cols else ""
-
-def get_cluster_columns_as_list(df_column_map: DataFrame, prefix: str, default_order: str = "asc", quote_char: str = '`', aliasing: str = "No"):
-    """
-    Args:
-        df_column_map (DataFrame): DataFrame containing column mapping information.
-        prefix (str): column prefix, if any
-        default_order: sort order
-        quote_char: character used to quote column names
-        aliasing: alias column names (Yes/No)
-    Returns:
-        str: a comma separated list of column names
-    """
-    filter_by = func.col("tgt_cluster_column_name").isNotNull()
-    col_to_order = "tgt_cluster_column_position"
-    cluster_cols = build_column_clause(df_column_map, "", "tgt_cluster_column_name", filter_by, col_to_order, default_order, "", prefix, quote_char, aliasing)
-    return cluster_cols if cluster_cols else ""
-
-def get_all_columns_as_join(df_column_map: DataFrame, tgt_prefix: str, src_prefix: str, default_order: str = "asc", quote_char: str = '`', aliasing: str = "No"):
-    """
-    Args:
-        df_column_map (DataFrame): DataFrame containing column mapping information.
-        tgt_prefix (str): column prefix for target columns
-        src_prefix (str): column prefix for source columns
-        default_order: sort order
-        quote_char: character used to quote column names
-        aliasing: alias column names (Yes/No)
-    Returns:
-        str: a sql join style string
-    """
-    filter_by = func.col("src_column_name").isNotNull() & func.col("tgt_column_name").isNotNull() & func.col("dml_action").isNull() & func.col("src_column_expression").isNull()
-    col_to_order = "tgt_column_position"
-    all_cols = build_column_clause(df_column_map, "tgt_column_name", "src_column_name", filter_by, col_to_order, default_order, tgt_prefix, src_prefix, quote_char, aliasing)
-    return all_cols if all_cols else ""
-
-def get_pkey_columns_as_join(df_column_map: DataFrame, tgt_prefix: str, src_prefix: str, default_order: str = "asc", quote_char: str = '`', aliasing: str = "No"):
-    """
-    Args:
-        df_column_map (DataFrame): DataFrame containing column mapping information.
-        tgt_prefix (str): column prefix for target columns
-        src_prefix (str): column prefix for source columns
-        default_order: sort order
-        quote_char: character used to quote column names
-        aliasing: alias column names (Yes/No)
-    Returns:
-        str: a sql join style string
-    """
-    filter_by = func.col("src_column_name").isNotNull() & func.col("tgt_pk_column_name").isNotNull()            # join pkey columns
-    col_to_order = "tgt_pk_column_position"
-    pkey_cols = build_column_clause(df_column_map, "tgt_column_name", "src_column_name", filter_by, col_to_order, default_order, tgt_prefix, src_prefix, quote_char, aliasing)
-    return pkey_cols if pkey_cols else ""
-
-def get_nonkey_columns_as_join(df_column_map: DataFrame, tgt_prefix: str, src_prefix: str, default_order: str = "asc", quote_char: str = '`', aliasing: str = "No"):
-    """
-    Args:
-        df_column_map (DataFrame): DataFrame containing column mapping information.
-        tgt_prefix (str): column prefix for target columns
-        src_prefix (str): column prefix for source columns
-        default_order: sort order
-        quote_char: character used to quote column names
-        aliasing: alias column names (Yes/No)
-    Returns:
-        str: a sql join style string
-    """
-    filter_by = func.col("src_column_name").isNotNull() & func.col("tgt_pk_column_name").isNull() & func.col("src_column_expression").isNull() & func.col("dml_action").isNull()         # join nonkey columns
-    col_to_order = "tgt_column_position"
-    nonkey_cols = build_column_clause(df_column_map, "tgt_column_name", "src_column_name", filter_by, col_to_order, default_order, tgt_prefix, src_prefix, quote_char, aliasing)
-    return nonkey_cols if nonkey_cols else ""
-
-def get_additional_columns_as_join(df_column_map: DataFrame, tgt_prefix: str, src_prefix: str, default_order: str = "asc", quote_char: str = '`', aliasing: str = "No"):
-    """
-    Args:
-        df_column_map (DataFrame): DataFrame containing column mapping information.
-        tgt_prefix (str): column prefix for target columns
-        src_prefix (str): column prefix for source columns
-        default_order: sort order
-        quote_char: character used to quote column names
-        aliasing: alias column names (Yes/No)
-    Returns:
-        str: a sql join style string
-    """
-    filter_by = func.col("src_column_name").isNotNull() & func.col("tgt_column_name").isNotNull() & func.col("src_column_expression").isNotNull()
-    col_to_order = "tgt_column_position"
-    additional_cols = build_column_clause(df_column_map, "tgt_column_name", "src_column_name", filter_by, col_to_order, default_order, tgt_prefix, src_prefix, quote_char, aliasing)
-    return additional_cols if additional_cols else ""
-
-def get_audit_columns_as_join(df_column_map: DataFrame, tgt_prefix: str, src_prefix: str, default_order: str = "asc", dml_op: str = "insert,update", quote_char: str = '`', aliasing: str = "No"):
-    """
-    Args:
-        df_column_map (DataFrame): DataFrame containing column mapping information.
-        tgt_prefix (str): column prefix for target columns
-        src_prefix (str): column prefix for source columns
-        default_order (str): sort order
-        dml_op (str): dml operation
-        quote_char (str): character used to quote column names
-        aliasing (str): alias column names (Yes/No)
-    Returns:
-        str: a sql join style string
-    """
-    if not any(op in dml_op.lower() for op in ["insert", "update"]):
-       return ""
-    dml_ops = [op.strip() for op in dml_op.split(",") if op.strip()]
-    dml_op = "|".join([fr"\b{op}\b" for op in dml_ops])
-    filter_by = func.col("src_column_name").isNull() & func.col("tgt_column_name").isNotNull() & (func.col("dml_action").rlike(rf"\b{dml_op}\b")) # audit columns
-    col_to_order = "tgt_column_position"
-    additional_cols = build_column_clause(df_column_map, "tgt_column_name", "tgt_column_name", filter_by, col_to_order, default_order, tgt_prefix, src_prefix, quote_char, aliasing)
-    return additional_cols if additional_cols else ""
-
-def bld_upd_expr_for_audit_columns(df_column_map: DataFrame) -> str:
-    """
-    Args:
-        df_column_map (DataFrame): DataFrame containing column mapping information.
-    Returns:
-        str: an update style expression
-    """
-    df_filtered = df_column_map.filter( (func.col("dml_action").isNotNull()) & (func.lower(func.col("dml_action")).contains("update")) )
-    return ", ".join([f"{row['tgt_column_name']} = current_timestamp()" for row in df_filtered.select('tgt_column_name').collect() if row['tgt_column_name']])
