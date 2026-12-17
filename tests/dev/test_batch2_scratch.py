@@ -50,7 +50,9 @@ def tbl(name, **extra):
 
 # COMMAND ----------
 
-# I3 / 2.1: de-dup keeps the newest copy, keeps ties, and only checks keys loaded in this run
+# I3 / 2.1 / 2.5: de-dup keeps the newest copy and keeps ties. Since fix plan 2.5 (owner, 2026-12-17) it checks
+# the whole table on every run, also when no rows were loaded, so older copies of keys not loaded in this run
+# (key D, left by an earlier failed de-dup) are removed too.
 dedup_table = f"{catalog}.{schema}.zz_dif_dedup_test"
 spark.sql(f"DROP TABLE IF EXISTS {dedup_table}")
 spark.sql(f"""CREATE TABLE {dedup_table} (`K1` STRING NOT NULL, `/X/K2` INT NOT NULL, val STRING,
@@ -72,23 +74,26 @@ column_map = spark.createDataFrame([
     Row(src_column_name=None, tgt_column_name="zdtim_updated_utc", tgt_column_position=5, tgt_pk_column_name=None, tgt_pk_column_position=None, dml_action="insert,update"),
 ], "src_column_name string, tgt_column_name string, tgt_column_position int, tgt_pk_column_name string, tgt_pk_column_position int, dml_action string")
 
-load_start = spark.sql("select unix_micros(TIMESTAMP'2026-06-01 00:00:00')").first()[0]
-sync_rec = {"records_inserted": 5, "load_start_utc_micros": load_start}
+sync_rec = {"records_inserted": 0}      # 2.5: no rows loaded in this run; de-dup still runs on the whole table
 ok = dif.dedup_target_table(spark, tbl("zz_dif_dedup_test"), column_map, lg, sync_rec)
 remaining = sorted((r.K1, r.val) for r in spark.table(dedup_table).collect())
+expected = sorted([("A", "a-new2"), ("B", "b-tie1"), ("B", "b-tie2"), ("C", "c-only"), ("D", "d-old2")])
 checks["I3_dedup_returned_true"] = ok is True
-checks["I3_dedup_rows"] = remaining == sorted([("A", "a-new2"), ("B", "b-tie1"), ("B", "b-tie2"), ("C", "c-only"),
-                                               ("D", "d-old1"), ("D", "d-old2")])
-checks["I3_dedup_counts"] = sync_rec.get("dedup_rows_deleted") == 3 and sync_rec.get("dedup_tied_keys") == 1
+checks["I3_dedup_rows"] = remaining == expected                       # D's older copy goes too (whole table)
+checks["I3_every_key_kept"] = {k for k, _ in remaining} == {"A", "B", "C", "D"}
+checks["I3_dedup_counts"] = sync_rec.get("dedup_rows_deleted") == 4 and sync_rec.get("dedup_tied_keys") == 1
 checks["I3_tie_warning_logged"] = any(lvl == "WARNING" and "same newest" in msg for lvl, msg in handler.records)
 checks["I3_metrics_logged"] = any("Deduplication Metrics:" in msg for _, msg in handler.records)
+delete_ops = spark.sql(f"DESCRIBE HISTORY {dedup_table}").filter("operation = 'DELETE'").collect()
+checks["I3_one_delete_commit"] = len(delete_ops) == 1
 
-# Without a load start the whole table is checked: D's older copy goes too
-sync_rec2 = {"records_inserted": 5, "load_start_utc_micros": None}
+# A second call finds nothing left (only the tie remains) and commits no DELETE
+sync_rec2 = {"records_inserted": 0}
 dif.dedup_target_table(spark, tbl("zz_dif_dedup_test"), column_map, lg, sync_rec2)
 remaining2 = sorted((r.K1, r.val) for r in spark.table(dedup_table).collect())
-checks["I3_whole_table_mode"] = remaining2 == sorted([("A", "a-new2"), ("B", "b-tie1"), ("B", "b-tie2"), ("C", "c-only"), ("D", "d-old2")])
-checks["I3_every_key_kept"] = {k for k, _ in remaining2} == {"A", "B", "C", "D"}
+checks["I3_second_call_no_change"] = remaining2 == expected and sync_rec2.get("dedup_rows_deleted") == 0
+checks["I3_second_call_no_delete_commit"] = \
+    len(spark.sql(f"DESCRIBE HISTORY {dedup_table}").filter("operation = 'DELETE'").collect()) == 1
 spark.sql(f"DROP TABLE IF EXISTS {dedup_table}")
 
 # COMMAND ----------

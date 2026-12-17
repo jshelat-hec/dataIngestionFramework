@@ -6,7 +6,7 @@
 #
 # Checks per run: run returned True; each table completed; housekeeping (OPTIMIZE/VACUUM) logged after the
 # table's writes and before "Sync completed"; clustering matches the config; from the second run on, no
-# CLUSTER BY operation; after de-dup no key loaded in this run has more than one row.
+# CLUSTER BY operation; after de-dup no key in the whole table keeps an older copy (fix plan 2.5).
 
 import glob, json, os, sys
 
@@ -72,7 +72,6 @@ results = []
 for run_no in range(1, runs + 1):
     start_versions = {table_name(r): last_version(table_name(r)) for r in config_rows}
     before_logs = set(glob.glob(f"{log_dir}/{prefix}_*.log"))
-    run_start_micros = spark.sql("select unix_micros(current_timestamp())").first()[0]
     status = dif.sync_sap_data_to_raw(spark, catalog_name, source_type, source_system, category, frequency)
 
     logs = sorted(glob.glob(f"{log_dir}/{prefix}_*.log"), key=os.path.getmtime)
@@ -100,13 +99,13 @@ for run_no in range(1, runs + 1):
         pk, ts = pk_and_ts(r)
         dup_keys = None
         if pk and ts:
+            # fix plan 2.5: de-dup checks the whole table, so no key anywhere in it may keep an older copy
+            # (copies sharing the newest timestamp are ties and are kept on purpose)
             pk_list = ", ".join(f"`{c}`" for c in pk)
             dup_keys = spark.sql(f"""
                 SELECT count(*) FROM (
-                    SELECT {pk_list} FROM {name} t
-                    WHERE EXISTS (SELECT 1 FROM {name} n WHERE unix_micros(n.`{ts}`) >= {run_start_micros}
-                                  AND {' AND '.join(f't.`{c}` = n.`{c}`' for c in pk)})
-                    GROUP BY {pk_list} HAVING count(*) > 1)""").first()[0]
+                    SELECT {pk_list} FROM {name}
+                    GROUP BY {pk_list} HAVING count(*) > 1 AND min(`{ts}`) < max(`{ts}`))""").first()[0]
 
         t_checks = {
             "completed": parsed.get(name, {}).get("Sync Status") == "completed",
@@ -117,11 +116,11 @@ for run_no in range(1, runs + 1):
             "clustering_matches_config": (mode in ("none", "auto") and auto) or
                                          (mode == "columns" and not auto and [c.lower() for c in current_cols] == [c.lower() for c in columns]),
             "no_cluster_change_after_first_run": run_no == 1 or "CLUSTER BY" not in ops,
-            "no_duplicate_loaded_keys": dup_keys in (None, 0),
+            "no_older_copies_in_table": dup_keys in (None, 0),
         }
         run_checks.update({f"{r.target_table}.{k}": v for k, v in t_checks.items()})
         tables_out.append({"table": name, "operations": ops, "clusterByAuto": auto, "clusteringColumns": current_cols,
-                           "pk": pk, "dup_loaded_keys": dup_keys,
+                           "pk": pk, "keys_with_older_copies": dup_keys,
                            "summary": {k: parsed.get(name, {}).get(k) for k in
                                        ("Sync Status", "Error", "Load Type", "Records Inserted", "Deduplicated Rows",
                                         "Optimize Time (min)", "Vacuum Time (min)", "Dedup Time (min)")}})

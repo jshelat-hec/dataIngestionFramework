@@ -155,7 +155,7 @@ def test_3_2_failed_alter_returns_false_and_logs(caplog):
 # ---------------------------------------------------------------- 2.1 / D3: de-dup SQL
 
 def test_2_1_queries_keep_newest_copy_and_never_use_row_number():
-    q = dif.build_dedup_queries("c.s.t1", "v", ["MANDT", "/PRA/DOC_NO"], "`zdtim_created_utc`", 1234)
+    q = dif.build_dedup_queries("c.s.t1", "v", ["MANDT", "/PRA/DOC_NO"], "`zdtim_created_utc`")
     delete = " ".join(q["delete"].split())
     assert "tgt.`zdtim_created_utc` < dup.dif_max_ts" in delete          # only copies older than the newest
     assert "dup.dif_copies > 1" in delete
@@ -165,19 +165,25 @@ def test_2_1_queries_keep_newest_copy_and_never_use_row_number():
     assert "ROW_NUMBER" not in view.upper()
 
 
-def test_2_1_queries_limit_to_keys_loaded_in_this_run():
-    view = " ".join(dif.build_dedup_queries("c.s.t1", "v", ["K"], "`ts`", 1700000000000000)["view"].split())
-    assert "unix_micros(new.`ts`) >= 1700000000000000" in view
-    assert "tgt.`K` = new.`K`" in view
+def test_2_5_view_covers_the_whole_table():
+    # fix plan 2.5 (owner, 2026-12-17): every row of the table is checked, as in version 2
+    view = " ".join(dif.build_dedup_queries("c.s.t1", "v", ["K"], "`ts`")["view"].split())
+    assert view.endswith("FROM c.s.t1 AS tgt")
+    assert "WHERE" not in view.upper() and "unix_micros" not in view and "new." not in view
 
 
-def test_2_1_queries_without_load_start_check_whole_table():
-    view = dif.build_dedup_queries("c.s.t1", "v", ["K"], "`ts`", None)["view"]
-    assert "unix_micros" not in view
+def test_2_5_queries_compare_only_key_and_insert_timestamp():
+    # no cluster-column join (the version 2 bug); only the key columns and the insert timestamp
+    q = dif.build_dedup_queries("c.s.t1", "v", ["MANDT", "BELNR"], "`zdtim_created_utc`")
+    delete = " ".join(q["delete"].split())
+    where = delete.split("WHERE", 2)[2]
+    assert where.strip().startswith("tgt.`MANDT` = dup.`MANDT` AND tgt.`BELNR` = dup.`BELNR` AND dup.dif_copies > 1 "
+                                    "AND tgt.`zdtim_created_utc` < dup.dif_max_ts")
+    assert where.count(" = ") == 2
 
 
 def test_2_1_stats_counts_ties():
-    stats = " ".join(dif.build_dedup_queries("c.s.t1", "v", ["K"], "`ts`", 1)["stats"].split())
+    stats = " ".join(dif.build_dedup_queries("c.s.t1", "v", ["K"], "`ts`")["stats"].split())
     assert "count_if(dif_copies > 1 AND dif_row_ts < dif_max_ts) AS rows_to_delete" in stats
     assert "dif_row_ts = dif_max_ts GROUP BY `K` HAVING count(*) > 1" in stats
 
@@ -192,7 +198,7 @@ def _patch_dedup(monkeypatch, pk=("K",), ts="`ts`", metrics=None):
 def test_2_1_dedup_deletes_and_records_counts(monkeypatch, caplog):
     _patch_dedup(monkeypatch)
     spark = _FakeSpark({"SELECT count_if": [_Row(rows_to_delete=3, tied_keys=1)]})
-    sync_rec = {"records_inserted": 10, "load_start_utc_micros": 5}
+    sync_rec = {"records_inserted": 10}
     lg = logging.getLogger("t21a")
     with caplog.at_level(logging.INFO, logger="t21a"):
         assert dif.dedup_target_table(spark, _tbl(), None, lg, sync_rec) is True
@@ -206,17 +212,26 @@ def test_2_1_dedup_deletes_and_records_counts(monkeypatch, caplog):
 def test_2_1_dedup_nothing_to_delete_runs_no_delete(monkeypatch):
     _patch_dedup(monkeypatch)
     spark = _FakeSpark({"SELECT count_if": [_Row(rows_to_delete=0, tied_keys=0)]})
-    sync_rec = {"records_inserted": 10, "load_start_utc_micros": 5}
+    sync_rec = {"records_inserted": 10}
     assert dif.dedup_target_table(spark, _tbl(), None, None, sync_rec) is True
     assert not any(q.startswith("DELETE") for q in spark.queries)
     assert sync_rec["dedup_rows_deleted"] == 0
 
 
-def test_2_1_dedup_skipped_when_no_rows_loaded(monkeypatch):
+def test_2_5_dedup_runs_when_no_rows_loaded(monkeypatch):
+    # a run that loads nothing still removes duplicates left by an earlier failed de-dup
     _patch_dedup(monkeypatch)
-    spark = _FakeSpark()
-    assert dif.dedup_target_table(spark, _tbl(), None, None, {"records_inserted": 0, "load_start_utc_micros": 5}) is True
-    assert spark.queries == []
+    spark = _FakeSpark({"SELECT count_if": [_Row(rows_to_delete=2, tied_keys=0)]})
+    sync_rec = {"records_inserted": 0}
+    assert dif.dedup_target_table(spark, _tbl(), None, None, sync_rec) is True
+    assert spark.queries[0].startswith("CREATE OR REPLACE TEMPORARY VIEW")
+    assert any(q.startswith("DELETE FROM c.s.t1") for q in spark.queries)
+    assert sync_rec["dedup_rows_deleted"] == 3        # from the DELETE metrics
+
+
+def test_2_5_load_start_no_longer_recorded():
+    assert "load_start_utc_micros" not in dif.init_sync_rec(SimpleNamespace(
+        source_system="s4p", source_schema="S", source_table="T", target_catalog="c", target_schema="s", target_table="t"))
 
 
 def test_2_1_dedup_without_primary_key_is_skipped(monkeypatch):
@@ -229,7 +244,7 @@ def test_2_1_dedup_without_primary_key_is_skipped(monkeypatch):
 def test_2_1_dedup_failure_returns_false(monkeypatch):
     _patch_dedup(monkeypatch)
     spark = _FakeSpark({"CREATE OR REPLACE TEMPORARY VIEW": RuntimeError("view failed")})
-    assert dif.dedup_target_table(spark, _tbl(), None, None, {"records_inserted": 1, "load_start_utc_micros": 5}) is False
+    assert dif.dedup_target_table(spark, _tbl(), None, None, {"records_inserted": 1}) is False
 
 
 def test_2_1_view_name_is_a_valid_identifier(monkeypatch):

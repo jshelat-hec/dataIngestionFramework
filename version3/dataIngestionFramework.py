@@ -40,7 +40,6 @@ def init_sync_rec(df_tbl2sync: Row) -> dict:
             "sync_start_time": None,
             "sync_end_time": None,
             "sync_time_in_minutes": None,
-            "load_start_utc_micros": None,  # Spark current_timestamp() before the first write; de-dup checks keys loaded after it
             "dedup_rows_deleted": 0,
             "dedup_tied_keys": 0,           # keys whose newest copies share the same timestamp; kept, not deleted
             "cluster_keys_changed": False   # set by sync_liquid_cluster; housekeeping runs OPTIMIZE FULL only then (fix plan 4.1)
@@ -1619,11 +1618,6 @@ def sync_table_data(dif_spark: SparkSession, jdbc_options: dict, df_tbl2sync: Ro
             log_message(lg, "warning", f"partition_expression '{df_tbl2sync.partition_expression}' for {target_table_name} "
                                        f"is not supported and is ignored; use liquid_cluster_expression instead.")
 
-        ## time before the first write, from Spark, so de-dup can find the keys loaded in this run
-        step = "read load start time"
-        df_now = exec_query(dif_spark, {}, "select unix_micros(current_timestamp()) as now_micros", lg, raise_on_error=True)
-        sync_rec['load_start_utc_micros'] = int(df_now.collect()[0][0])
-
         ## truncate target table to wipe and load data; a failed truncate stops the table before any rows are written
         if sync_rec['load_type'] == 'wipeNload':
             step = "truncate target table"
@@ -1999,21 +1993,20 @@ def get_tgt_pkey_column_names(df_column_map: DataFrame) -> List[str]:
     return [row["tgt_pk_column_name"] for row in rows]
 
 
-def build_dedup_queries(target_table_name: str, dup_view_name: str, pk_column_names: List[str], ts_column: str,
-                        load_start_utc_micros: Optional[int]) -> dict:
+def build_dedup_queries(target_table_name: str, dup_view_name: str, pk_column_names: List[str], ts_column: str) -> dict:
     """
     Build the SQL statements used by dedup_target_table.
 
-    A key is a duplicate when it has more than one row. For each duplicate key the copies older than the newest
-    copy (by ts_column) are deleted. Copies that share the newest timestamp are kept and counted as ties, so a
-    key never loses all its rows. When load_start_utc_micros is set, only keys with a row inserted at or after it
-    (keys loaded in this run) are checked.
+    The whole table is checked on every run, as in version 2, so duplicates left by an earlier failed or skipped
+    de-dup are removed by the next run (fix plan 2.5, owner 2026-12-17). A key is a duplicate when it has more
+    than one row. For each duplicate key the copies older than the newest copy (by ts_column) are deleted.
+    Copies that share the newest timestamp are kept and counted as ties, so a key never loses all its rows (D3).
+    Only primary key columns and ts_column are compared (no cluster columns).
     Args:
         target_table_name (str): fully qualified target table name
         dup_view_name (str): name of the temporary view
         pk_column_names (List[str]): primary key column names without quotes, in key order
         ts_column (str): quoted insert timestamp column, e.g. "`zdtim_created_utc`"
-        load_start_utc_micros (int): Spark current_timestamp() in microseconds before the first write, or None
     Returns:
         dict: "view", "stats" and "delete" SQL statements
     """
@@ -2024,20 +2017,12 @@ def build_dedup_queries(target_table_name: str, dup_view_name: str, pk_column_na
     def join(left: str, right: str) -> str:
         return " AND ".join(f"{left}.{c} = {right}.{c}" for c in quoted)
 
-    loaded_keys_filter = ""
-    if load_start_utc_micros is not None:
-        loaded_keys_filter = f"""
-        WHERE EXISTS (
-            SELECT 1 FROM {target_table_name} AS new
-            WHERE unix_micros(new.{ts_column}) >= {int(load_start_utc_micros)}
-              AND {join("tgt", "new")}
-        )"""
     view = f"""
         CREATE OR REPLACE TEMPORARY VIEW {dup_view_name} AS
         SELECT {tgt_pk_list}, tgt.{ts_column} AS dif_row_ts,
                max(tgt.{ts_column}) OVER (PARTITION BY {tgt_pk_list}) AS dif_max_ts,
                count(*) OVER (PARTITION BY {tgt_pk_list}) AS dif_copies
-        FROM {target_table_name} AS tgt{loaded_keys_filter}
+        FROM {target_table_name} AS tgt
     """
     stats = f"""
         SELECT
@@ -2064,14 +2049,14 @@ def dedup_target_table(dif_spark: SparkSession, df_tbl2sync: Row, df_column_map,
                        sync_rec: Optional[dict] = None) -> bool:
     """
     Remove duplicate rows by primary key from the target table, keeping the newest copy of each key.
-    Only keys loaded in this run are checked when sync_rec["load_start_utc_micros"] is set. Copies that share the
-    newest timestamp are kept and logged as ties (see build_dedup_queries).
+    The whole table is checked on every run, also when no rows were loaded, as in version 2 (fix plan 2.5).
+    Copies that share the newest timestamp are kept and logged as ties (see build_dedup_queries).
     Args:
         dif_spark (SparkSession): Active Spark session
         df_tbl2sync (Row): Row containing table synchronization metadata
         df_column_map (DataFrame): DataFrame containing column mapping information.
         lg (logging.Logger): Logger for logging task status and errors
-        sync_rec (dict): sync record; read: records_inserted, load_start_utc_micros; written: dedup_rows_deleted, dedup_tied_keys
+        sync_rec (dict): sync record; written: dedup_rows_deleted, dedup_tied_keys
     Returns:
         bool: True if deduplication was successful or not needed, False otherwise
     """
@@ -2090,13 +2075,8 @@ def dedup_target_table(dif_spark: SparkSession, df_tbl2sync: Row, df_column_map,
             log_message(lg, "warning", f"No insert audit column for table {target_table_name}; deduplication skipped.")
             return True
 
-        if sync_rec.get("load_start_utc_micros") is not None and not sync_rec.get("records_inserted"):
-            log_message(lg, "info", f"No rows loaded into {target_table_name} in this run; deduplication skipped.")
-            return True
-
-        # "tgt" is the table being deduped, "dup" is the view of rows for the checked keys
-        queries = build_dedup_queries(target_table_name, dup_view_name, pk_column_names, ts_column,
-                                      sync_rec.get("load_start_utc_micros"))
+        # "tgt" is the table being deduped, "dup" is the view of all its rows with the per-key newest timestamp
+        queries = build_dedup_queries(target_table_name, dup_view_name, pk_column_names, ts_column)
 
         start_datetime = datetime.now()
         log_message(lg, "info", f"Deduplication for {target_table_name} started.")
