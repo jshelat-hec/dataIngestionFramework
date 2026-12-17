@@ -5,8 +5,7 @@ from sap_databricks_sync_sdk.src.dataIngestionFramework import *
 
 g_dif_spark = SparkSession.builder.getOrCreate()
 g_dif_spark.conf.set("spark.sql.execution.arrow.pyspark.enabled", "true")
-# Disable the retention duration check
-g_dif_spark.conf.set("spark.databricks.delta.retentionDurationCheck.enabled", "false")
+# The Delta retention duration check stays on: VACUUM uses the default retention (fix plan 5.17)
 
 # Job parameters (widgets). All five are required: a missing or empty one fails the run instead of falling
 # back to defaults (fix plan 5.11, decision D8). Values are checked further in sync_sap_data_to_raw (5.10).

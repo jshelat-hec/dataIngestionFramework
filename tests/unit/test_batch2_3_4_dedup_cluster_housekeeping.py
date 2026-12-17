@@ -267,7 +267,22 @@ def test_4_1_plain_optimize_when_keys_unchanged(expression):
     sync_rec = {"cluster_keys_changed": False}
     assert dif.vacuum_and_optimize(spark, _tbl(liquid_cluster_expression=expression), None, sync_rec) is True
     assert _optimizes(spark) == ["OPTIMIZE c.s.t1"]
-    assert "VACUUM c.s.t1 RETAIN 24 HOURS" in spark.queries
+    assert "VACUUM c.s.t1" in spark.queries                 # 5.17: default retention (7 days), no RETAIN clause
+
+
+def test_5_17_vacuum_uses_default_retention():
+    spark = _FakeSpark({"select 1": [_Row(x=1)]})
+    assert dif.vacuum_and_optimize(spark, _tbl(liquid_cluster_expression=None), None, {}) is True
+    vacuums = [q for q in spark.queries if q.upper().startswith("VACUUM")]
+    assert vacuums == ["VACUUM c.s.t1"]
+    assert not any("RETAIN" in q.upper() for q in spark.queries)
+
+
+def test_5_17_notebook_keeps_retention_duration_check():
+    import os
+    notebook = os.path.join(os.path.dirname(dif.__file__), "sap2databricks_raw_layer_main.py")
+    # the notebook no longer turns off spark.databricks.delta.retentionDurationCheck.enabled
+    assert "retentionDurationCheck" not in open(notebook, encoding="utf-8").read()
 
 
 def test_4_1_full_optimize_when_keys_changed_in_this_sync(caplog):

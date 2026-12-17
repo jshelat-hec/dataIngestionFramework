@@ -1960,7 +1960,8 @@ def vacuum_and_optimize(dif_spark, df_tbl2sync: Row, lg: logging.Logger = None, 
     if keys_changed:
         log_message(lg, "info", f"Cluster keys of {target_table_name} changed in this sync: running OPTIMIZE FULL")
     all_ok &= run_step("OPTIMIZE", f"OPTIMIZE {target_table_name}{full}", "optimize_time_in_minutes")
-    all_ok &= run_step("VACUUM", f"VACUUM {target_table_name} RETAIN 24 HOURS", "vacuum_time_in_minutes")
+    # No RETAIN clause: the table's delta.deletedFileRetentionDuration applies, 7 days by default (fix plan 5.17)
+    all_ok &= run_step("VACUUM", f"VACUUM {target_table_name}", "vacuum_time_in_minutes")
     return all_ok
 
 
