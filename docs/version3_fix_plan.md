@@ -1,6 +1,6 @@
 # Data Ingestion Framework (DIF) - Version 3 Fix Plan
 
-Status: DRAFT, created 2026-12-16. Done (code modified and tested): batch 1; items 2.1, 2.3, 2.4, 2.5, 2.6, 3.1, 3.2, 3.3, 3.4, 4.1, 4.2, 4.3, 5.1–5.13, 5.15–5.19. Skipped: 2.2, 3.5, 5.14. Not yet: 6.1 (and I12, which waits on it).
+Status: DRAFT, created 2026-12-16. Done (code modified and tested): batch 1; items 2.1, 2.3, 2.4, 2.5, 2.6, 3.1, 3.2, 3.3, 3.4, 4.1, 4.2, 4.3, 5.1–5.13, 5.15–5.20. Skipped: 2.2, 3.5, 5.14. Not yet: 6.1 (and I12, which waits on it).
 
 This file drives the fixes for the issues in `version3_project_summary.md`. Section numbers in the "Issue" column (for example 3.1) refer to that file. Line numbers refer to `version3/dataIngestionFramework.py` as read on 2026-12-16 and will move as code changes.
 
