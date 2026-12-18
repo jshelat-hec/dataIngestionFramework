@@ -123,9 +123,12 @@ flowchart TD
     TC --> TG["add_target_table_column_tags (640)<br/>DD03VT rollname, domname, checktable"]
     TG --> PC{"post_creation_sql set?"}
     PC -- yes --> PC1["exec_query (128) with spark.sql"]
+    PC1 -- fails --> DROP["DROP the new, empty table<br/>return No (5.19)"]
     PC -- no --> AC
     PC1 --> AC["add_additional_columns (679)<br/>computed columns"]
     AC --> AA["add_additional_columns (679)<br/>audit columns"]
+    AC -- fails --> DROP
+    AA -- fails --> DROP
     AA --> TS{"incremental?"}
     TS -- yes --> TS1["write_timestamp_value (308)<br/>empty timestamps row"]
     TS -- no --> PK
@@ -138,12 +141,12 @@ flowchart TD
     classDef fail fill:#f8d7da,stroke:#b02a37,color:#000
     classDef hana fill:#cfe2ff,stroke:#0a58ca,color:#000
     classDef warn fill:#fff3cd,stroke:#997404,color:#000
-    class NO fail
+    class NO,DROP fail
     class TC,TG hana
-    class TP,PC1,AC,AA,TS1,PK2 warn
+    class TP,TS1,PK2 warn
 ```
 
-Comments, tags, properties, `post_creation_sql`, computed and audit columns are log-and-continue. Their table comment and tag values are read from HANA, then written with `spark.sql`.
+Comments, tags, properties, the empty timestamps row and the primary key step are log-and-continue. When `post_creation_sql`, the computed columns or the audit columns fail, the new table is dropped (it holds no rows) and the table fails, so the next run creates it again from scratch (item 5.19). An existing table is never dropped. Table comment and tag values are read from HANA, then written with `spark.sql`.
 
 ## 4. Data load: `sync_table_data` (1570)
 
@@ -209,7 +212,7 @@ flowchart TD
     D1 -- no --> SK["skip, return True"]
     D1 -- yes --> D2["get_insert_timestamp_column (1968)<br/>zdtim_created_utc"]
     D2 --> D3{"found?"}
-    D3 -- no --> SKW["warning, skip, return True"]
+    D3 -- no --> SKW["error, return False<br/>(table fails, 5.19)"]
     D3 -- yes --> Q["build_dedup_queries (1997)"]
     Q --> V["temp view: one row per duplicate key<br/>row_number() and max() over the key (2.6)"]
     V --> ST["stats: rows_to_delete, tied_keys<br/>(ties: warning, kept)"]
@@ -226,8 +229,7 @@ flowchart TD
 
     classDef fail fill:#f8d7da,stroke:#b02a37,color:#000
     classDef warn fill:#fff3cd,stroke:#997404,color:#000
-    class FL fail
-    class SKW warn
+    class FL,SKW fail
 ```
 
 ### `run_post_sync_sql` (1490)

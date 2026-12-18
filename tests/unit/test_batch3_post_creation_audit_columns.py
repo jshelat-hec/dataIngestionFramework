@@ -124,16 +124,21 @@ def test_3_1_post_creation_sql_runs_before_computed_and_audit_columns(monkeypatc
     assert order.index("post_creation_sql") < order.index("computed columns") < order.index("audit columns")
 
 
-def test_3_1_failed_post_creation_sql_is_logged_and_table_still_created(monkeypatch, caplog):
+def test_5_19_failed_post_creation_sql_drops_the_new_table(monkeypatch, caplog):
+    # fix plan 5.19 (owner, 2026-12-18): was log-and-continue (3.1); now the new, empty table is dropped and fails
     calls = []
     _patch_create(monkeypatch, calls)
+    spark = _Spark(fail_sql=True)
+    sync_rec = dif.init_sync_rec(_tbl())
     lg = logging.getLogger("t31c")
     with caplog.at_level(logging.INFO, logger="t31c"):
-        result = dif.check_and_create_target_table(_Spark(fail_sql=True), {"url": "x"}, _tbl(), None,
-                                                   dif.init_sync_rec(_tbl()), lg)
-    assert result == "Yes"
+        result = dif.check_and_create_target_table(spark, {"url": "x"}, _tbl(), None, sync_rec, lg)
+    assert result == "No"
     assert "bad post_creation_sql" in caplog.text
     assert "post_creation_sql applied" not in caplog.text
+    assert "DROP TABLE IF EXISTS c.s.acdoca" in spark.sql_queries
+    assert sync_rec["error"] == "check_and_create_target_table: post_creation_sql failed; new table c.s.acdoca dropped"
+    assert not any(c[0] in ("computed columns", "audit columns", "timestamps") for c in calls)
 
 
 def test_3_1_no_post_creation_sql_runs_nothing(monkeypatch):

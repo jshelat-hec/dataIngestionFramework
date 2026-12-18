@@ -713,18 +713,20 @@ def add_additional_columns(dif_spark: SparkSession, df_tbl2sync: Row, column_typ
                 if has_value(tgt_column_comment):
                     comment_text = escape_sql_string(tgt_column_comment)
                     comment_clause = f' COMMENT "{comment_text}"'
+                # Each step raises on error, so a failed ADD COLUMN, nullability or default returns False and the
+                # new table is dropped by check_and_create_target_table (fix plan 5.19)
                 query_str = f"""ALTER TABLE {target_table_name} ADD COLUMN {tgt_column} {tgt_column_type}{comment_clause};"""
-                exec_query(dif_spark, {}, query_str, lg)
+                exec_query(dif_spark, {}, query_str, lg, raise_on_error=True)
 
                 # Set nullability if specified
                 if tgt_column_nullability:
                     query_str = f"""ALTER TABLE {target_table_name} ALTER COLUMN {tgt_column} SET {tgt_column_nullability};"""
-                    exec_query(dif_spark, {}, query_str, lg)
+                    exec_query(dif_spark, {}, query_str, lg, raise_on_error=True)
 
                 # Set default value if specified
                 if tgt_column_default:
                     query_str = f"""ALTER TABLE {target_table_name} ALTER COLUMN {tgt_column} SET DEFAULT {tgt_column_default};"""
-                    exec_query(dif_spark, {}, query_str, lg)
+                    exec_query(dif_spark, {}, query_str, lg, raise_on_error=True)
         return True
     except Exception as err_text:
         function_name = inspect.currentframe().f_code.co_name
@@ -775,8 +777,29 @@ def create_target_table_pkey(dif_spark: SparkSession, df_tbl2sync: Row, df_src: 
 
 
 def check_and_create_target_table(dif_spark: SparkSession, jdbc_options: dict, df_tbl2sync: Row, df_src: DataFrame, sync_rec: dict, lg: logging.Logger = None) -> str:
+    """
+    Create the target table when it does not exist, then add the primary key when it is missing.
+    The creation steps run only for a new table. When post_creation_sql, the computed columns or the audit columns
+    fail, the new (empty) table is dropped and 'No' is returned, so the table fails and the next run creates it again
+    from scratch (fix plan 5.19). Table comments, column tags and table properties stay log-and-continue (D2).
+    Returns:
+        str: 'Yes' when the table exists or was created completely, otherwise 'No'
+    """
     is_table_created = 'No'
     query_str = ""
+    target_table_name = f"{df_tbl2sync.target_catalog}.{df_tbl2sync.target_schema}.{df_tbl2sync.target_table}"
+    created_here = False        # the table was created in this call
+    setup_complete = False
+
+    def drop_new_table(reason: str) -> str:
+        # The table was created in this call and holds no rows yet: drop it so the next run retries the creation
+        sync_rec["error"] = f"check_and_create_target_table: {reason}; new table {target_table_name} dropped"
+        log_message(lg, "error", f"Table setup failed for new table {target_table_name}: {reason}. "
+                                 f"Dropping the new, empty table so the next run creates it again.")
+        if exec_query(dif_spark, {}, f"DROP TABLE IF EXISTS {target_table_name}", lg) is None:
+            log_message(lg, "error", f"Could not drop the new table {target_table_name}; drop it before the next run.")
+        return 'No'
+
     try:
         query_str = df_tbl2sync.target_table_exists_query.format(target_catalog=df_tbl2sync.target_catalog,
                                                                        target_schema=df_tbl2sync.target_schema,
@@ -787,6 +810,7 @@ def check_and_create_target_table(dif_spark: SparkSession, jdbc_options: dict, d
         if table_exists == 0:  ## table does not exist
             if not create_target_table(dif_spark, df_tbl2sync, df_src, lg):
                 return is_table_created
+            created_here = True
 
             # Add comments to target table
             add_target_table_comments(dif_spark, jdbc_options, df_tbl2sync, lg)
@@ -797,15 +821,18 @@ def check_and_create_target_table(dif_spark: SparkSession, jdbc_options: dict, d
             # (empty JDBC options), not on the source system (fix plan 3.1).
             if (df_tbl2sync.post_creation_sql or "").strip():
                 query_str = df_tbl2sync.post_creation_sql
-                if exec_query(dif_spark, {}, query_str, lg) is not None:
-                    log_message(lg, "info", f"post_creation_sql applied to {df_tbl2sync.target_catalog}."
-                                            f"{df_tbl2sync.target_schema}.{df_tbl2sync.target_table}: {query_str}")
+                if exec_query(dif_spark, {}, query_str, lg) is None:
+                    return drop_new_table("post_creation_sql failed")
+                log_message(lg, "info", f"post_creation_sql applied to {target_table_name}: {query_str}")
 
             # Add computed columns, if any - add these first before adding audit columns
-            add_additional_columns(dif_spark, df_tbl2sync, column_type='computed columns', lg=lg)
+            if not add_additional_columns(dif_spark, df_tbl2sync, column_type='computed columns', lg=lg):
+                return drop_new_table("adding the computed columns failed")
 
             # Add audit columns
-            add_additional_columns(dif_spark, df_tbl2sync, column_type='audit columns', lg=lg)
+            if not add_additional_columns(dif_spark, df_tbl2sync, column_type='audit columns', lg=lg):
+                return drop_new_table("adding the audit columns failed")
+            setup_complete = True
 
             is_table_created = 'Yes'  # set table created
             # Create an empty timestamp record for target table
@@ -828,6 +855,8 @@ def check_and_create_target_table(dif_spark: SparkSession, jdbc_options: dict, d
             lg.error(f"Function: {function_name} Query: {query_str} Error: {err_text}")
         else:
             print(f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        if created_here and not setup_complete:
+            return drop_new_table(f"unexpected error during table setup: {err_text}")
         return is_table_created
 
 
@@ -2072,8 +2101,13 @@ def dedup_target_table(dif_spark: SparkSession, df_tbl2sync: Row, df_column_map,
 
         ts_column = get_insert_timestamp_column(df_column_map)
         if not ts_column:
-            log_message(lg, "warning", f"No insert audit column for table {target_table_name}; deduplication skipped.")
-            return True
+            # A keyed table without its insert audit column cannot be de-duplicated, so duplicates would pile up
+            # unseen: fail the table instead of skipping (fix plan 5.19)
+            sync_rec["error"] = (f"dedup_target_table: no insert audit column in {target_table_name}; "
+                                 f"the table has a primary key and cannot be de-duplicated")
+            log_message(lg, "error", f"No insert audit column for table {target_table_name}, which has a primary key; "
+                                     f"deduplication is not possible and the table fails.")
+            return False
 
         # "tgt" is the table being deduped, "dup" is the view of its duplicate keys with their newest timestamp
         queries = build_dedup_queries(target_table_name, dup_view_name, pk_column_names, ts_column)

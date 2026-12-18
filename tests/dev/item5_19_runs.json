@@ -1,0 +1,20 @@
+{
+  "run_name": "dif_version3 item 5.19 tests (table setup failures drop the new table; scratch only, no HANA)",
+  "timeout_seconds": 1800,
+  "tasks": [
+    {
+      "task_key": "item5_19_setup_failures",
+      "existing_cluster_id": "0608-022458-88rhs0bf",
+      "notebook_task": {
+        "notebook_path": "/Workspace/Users/jshelat@hilcorp.com/dif_version3/tests/test_item5_19_setup_failures",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "catalog_name": "bi_test.db_jobctl",
+          "source_type": "saphana",
+          "source_system": "s4p",
+          "base_table": "tj30"
+        }
+      }
+    }
+  ]
+}

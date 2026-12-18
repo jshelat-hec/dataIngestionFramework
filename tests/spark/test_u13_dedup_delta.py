@@ -133,11 +133,13 @@ def test_u13_dedup_repairs_older_copies_from_an_earlier_run(dedup_table):
     assert sync_rec["dedup_rows_deleted"] == 4
 
 
-def test_u13_dedup_without_insert_audit_column_is_skipped(dedup_table, caplog):
+def test_u13_dedup_without_insert_audit_column_fails(dedup_table, caplog):
+    # fix plan 5.19: a keyed table without its insert audit column fails instead of being skipped
     spark, cmap = dedup_table
     no_audit = cmap.filter("dml_action is null")
+    sync_rec = {}
     lg = logging.getLogger("u13_noaudit")
-    with caplog.at_level(logging.WARNING, logger="u13_noaudit"):
-        assert dif.dedup_target_table(spark, _tbl(), no_audit, lg, {}) is True
-    assert "No insert audit column" in caplog.text
+    with caplog.at_level(logging.ERROR, logger="u13_noaudit"):
+        assert dif.dedup_target_table(spark, _tbl(), no_audit, lg, sync_rec) is False
+    assert "No insert audit column" in caplog.text and "no insert audit column" in sync_rec["error"]
     assert len(_remaining(spark)) == len(ROWS) and _deletes(spark) == []
