@@ -1,11 +1,10 @@
 """
-U13: local PySpark tests for the four functions that need real DataFrames:
-load_source_table_columns, load_target_table_cluster_columns, load_target_table_columns, build_column_map.
+U13: local PySpark tests for the functions that need real DataFrames:
+load_source_table_columns, load_target_table_columns, build_column_map.
+(load_target_table_cluster_columns and the cluster columns of the column map were removed on 2026-12-18.)
 
-Only exec_query is replaced: it returns DataFrames shaped like the real query results (the HANA metadata query,
-the information_schema query and DESCRIBE EXTENDED). The DESCRIBE EXTENDED "Table Properties" values are copied
-from Dev tables bi_test.db_jobctl.tj30, tj30t and pra_acc_doc_hdr (read 2026-12-18), shortened after the
-clustering keys. Run: see tests/spark/conftest.py.
+Only exec_query is replaced: it returns DataFrames shaped like the real query results (the HANA metadata query
+and the information_schema query). Run: see tests/spark/conftest.py.
 """
 import json
 import logging
@@ -19,14 +18,7 @@ SRC_SCHEMA = ("src_column_name string, src_column_position int, src_data_type st
               "src_pk_column_name string, src_pk_column_position int, tgt_data_type string, tgt_null_status string, "
               "src_column_comment string")
 TGT_SCHEMA = "tgt_column_name string, tgt_column_position int, tgt_pk_column_name string, tgt_pk_column_position int"
-DESCRIBE_SCHEMA = "col_name string, data_type string, comment string"
 
-PROPS_TJ30 = ('[clusteringColumns=[["MANDT"],["STSMA"],["ESTAT"]],delta.autoOptimize.optimizeWrite=true,'
-              'delta.columnMapping.mode=name,delta.enableDeletionVectors=true,delta.minWriterVersion=7]')
-PROPS_TJ30T = ('[clusterByAuto=true,clusteringColumns=[],delta.autoOptimize.optimizeWrite=true,'
-               'delta.columnMapping.mode=name,delta.minWriterVersion=7]')
-PROPS_NONE = "[delta.autoOptimize.optimizeWrite=true,delta.columnMapping.mode=name,delta.minWriterVersion=7]"
-PROPS_SPECIAL = '[clusteringColumns=[["/PRA/DOC_NO"],["MANDT"]],delta.columnMapping.mode=name]'
 
 # Source columns as the HANA metadata query returns them (positions from 1; key MANDT, BUKRS)
 SOURCE_ROWS = [
@@ -64,20 +56,13 @@ def _tbl(**extra):
 class _Queries:
     """Stand-in for exec_query: returns the prepared DataFrame for each kind of query and records the calls."""
 
-    def __init__(self, spark, source=SOURCE_ROWS, target=TARGET_ROWS, properties=PROPS_TJ30, describe_rows=None):
+    def __init__(self, spark, source=SOURCE_ROWS, target=TARGET_ROWS):
         self.spark, self.calls = spark, []
         self.source = None if source is None else spark.createDataFrame(source, SRC_SCHEMA)
         self.target = None if target is None else spark.createDataFrame(target, TGT_SCHEMA)
-        if describe_rows is None:
-            describe_rows = [("MANDT", "string", None), ("", "", ""), ("# Detailed Table Information", "", "")]
-            if properties is not None:
-                describe_rows.append(("Table Properties", properties, ""))
-        self.describe = spark.createDataFrame(describe_rows, DESCRIBE_SCHEMA)
 
     def __call__(self, dif_spark, jdbc_option, query_str, lg=None, raise_on_error=False, args=None):
         self.calls.append((bool(jdbc_option), query_str))
-        if query_str.startswith("DESCRIBE EXTENDED"):
-            return self.describe
         return self.source if jdbc_option else self.target
 
 
@@ -117,80 +102,36 @@ def test_u13_source_columns_query_error_is_none_and_logged(spark, monkeypatch, c
     assert "load_source_table_columns" in caplog.text
 
 
-# ---------------------------------------------------------------- load_target_table_cluster_columns
-
-@pytest.mark.parametrize("properties, expected", [
-    (PROPS_TJ30, [("MANDT", 1), ("STSMA", 2), ("ESTAT", 3)]),
-    (PROPS_SPECIAL, [("/PRA/DOC_NO", 1), ("MANDT", 2)]),
-])
-def test_u13_cluster_columns_from_table_properties(spark, monkeypatch, properties, expected):
-    q = _Queries(spark, properties=properties)
-    monkeypatch.setattr(dif, "exec_query", q)
-    df = dif.load_target_table_cluster_columns(spark, "c.s.ztest")
-    assert sorted((r.tgt_cluster_column_name, r.tgt_cluster_column_position) for r in df.collect()) == sorted(expected)
-    assert q.calls == [(False, "DESCRIBE EXTENDED c.s.ztest")]
-
-
-@pytest.mark.parametrize("properties", [PROPS_TJ30T, PROPS_NONE, None, "", '[clusteringColumns=[],delta.x=1]'])
-def test_u13_cluster_columns_none_when_auto_or_absent(spark, monkeypatch, properties):
-    monkeypatch.setattr(dif, "exec_query", _Queries(spark, properties=properties))
-    assert dif.load_target_table_cluster_columns(spark, "c.s.ztest") is None
-
-
-def test_u13_cluster_columns_empty_describe_is_none(spark, monkeypatch):
-    monkeypatch.setattr(dif, "exec_query", _Queries(spark, describe_rows=[]))
-    assert dif.load_target_table_cluster_columns(spark, "c.s.ztest") is None
-
-
-def test_u13_cluster_columns_describe_error_is_none_and_logged(spark, monkeypatch, caplog):
-    monkeypatch.setattr(dif, "exec_query", lambda *a, **k: None)
-    lg = logging.getLogger("u13_cl")
-    with caplog.at_level(logging.ERROR, logger="u13_cl"):
-        assert dif.load_target_table_cluster_columns(spark, "c.s.ztest", lg) is None
-    assert "DESCRIBE EXTENDED c.s.ztest" in caplog.text
-
-
 # ---------------------------------------------------------------- load_target_table_columns
 
-def test_u13_target_columns_with_clustering(spark, monkeypatch):
-    q = _Queries(spark, properties='[clusteringColumns=[["BUKRS"],["MANDT"]],delta.x=1]')
+def test_u13_target_columns_ordered_with_keys_and_no_cluster_columns(spark, monkeypatch):
+    # the cluster columns and the DESCRIBE EXTENDED read were removed (owner, 2026-12-18)
+    q = _Queries(spark)
     monkeypatch.setattr(dif, "exec_query", q)
     df = dif.load_target_table_columns(spark, _tbl())
     rows = df.collect()
     assert [r.tgt_column_name for r in rows] == [r[0] for r in TARGET_ROWS]          # ordered by position
     cols = _by_name(df, "tgt_column_name")
-    assert (cols["BUKRS"]["tgt_cluster_column_name"], cols["BUKRS"]["tgt_cluster_column_position"]) == ("BUKRS", 1)
-    assert (cols["MANDT"]["tgt_cluster_column_name"], cols["MANDT"]["tgt_cluster_column_position"]) == ("MANDT", 2)
-    assert cols["AMT"]["tgt_cluster_column_name"] is None
     assert (cols["MANDT"]["tgt_pk_column_name"], cols["MANDT"]["tgt_pk_column_position"]) == ("MANDT", 1)
+    assert df.columns == ["tgt_column_name", "tgt_column_position", "tgt_pk_column_name", "tgt_pk_column_position"]
     assert df.is_cached
-    assert q.calls[1] == (False, "SELECT ... WHERE c.table_catalog = 'c' AND c.table_schema = 's' AND c.table_name = 'ztest'")
-
-
-def test_u13_target_columns_without_clustering_have_typed_empty_cluster_fields(spark, monkeypatch):
-    monkeypatch.setattr(dif, "exec_query", _Queries(spark, properties=PROPS_TJ30T))
-    df = dif.load_target_table_columns(spark, _tbl())
-    types = dict(df.dtypes)
-    assert types["tgt_cluster_column_name"] == "string" and types["tgt_cluster_column_position"] == "int"
-    assert all(r.tgt_cluster_column_name is None and r.tgt_cluster_column_position is None for r in df.collect())
+    assert q.calls == [(False, "SELECT ... WHERE c.table_catalog = 'c' AND c.table_schema = 's' AND c.table_name = 'ztest'")]
 
 
 def test_u13_target_columns_blank_name_becomes_null(spark, monkeypatch):
-    monkeypatch.setattr(dif, "exec_query", _Queries(spark, target=[("MANDT", 1, "MANDT", 1), ("", 2, None, None)],
-                                                    properties=PROPS_NONE))
+    monkeypatch.setattr(dif, "exec_query", _Queries(spark, target=[("MANDT", 1, "MANDT", 1), ("", 2, None, None)]))
     names = [r.tgt_column_name for r in dif.load_target_table_columns(spark, _tbl()).collect()]
     assert names == ["MANDT", None]
 
 
 def test_u13_target_columns_missing_table_is_none(spark, monkeypatch):
-    monkeypatch.setattr(dif, "exec_query", _Queries(spark, target=[], properties=PROPS_NONE))
+    monkeypatch.setattr(dif, "exec_query", _Queries(spark, target=[]))
     assert dif.load_target_table_columns(spark, _tbl()) is None
-
 
 # ---------------------------------------------------------------- build_column_map
 
 def _column_map(spark, monkeypatch, tbl=None, caplog=None):
-    q = _Queries(spark, properties=PROPS_NONE)
+    q = _Queries(spark)
     monkeypatch.setattr(dif, "exec_query", q)
     tbl = tbl or _tbl()
     df_src = dif.load_source_table_columns(spark, {"url": "x"}, tbl)
@@ -260,7 +201,7 @@ def test_u13_column_map_two_computed_columns(spark, monkeypatch):
 
 
 def test_u13_column_map_missing_required_column_is_none(spark, monkeypatch, caplog):
-    q = _Queries(spark, properties=PROPS_NONE)
+    q = _Queries(spark)
     monkeypatch.setattr(dif, "exec_query", q)
     tbl = _tbl()
     df_src = dif.load_source_table_columns(spark, {"url": "x"}, tbl)

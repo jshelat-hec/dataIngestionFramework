@@ -292,4 +292,4 @@ flowchart LR
 | `init_sync_rec` | 11 | Empty sync record per table | `sync_sap_data_to_raw` |
 | `get_batch_size` | 95 | `batch_size`, or 1,000,000 when NULL or not positive (5.4) | `sync_table_data` |
 
-`load_target_table_cluster_columns` (847) is still called by `load_target_table_columns`, but its result is only used to satisfy the column check in `build_column_map` (review finding, not removed).
+`load_target_table_cluster_columns` and the two cluster columns of the column map were removed on 2026-12-18 (owner request). Clustering is read only by `get_table_clustering` (`DESCRIBE DETAIL`) in `sync_liquid_cluster`.

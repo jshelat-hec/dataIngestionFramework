@@ -860,66 +860,10 @@ def check_and_create_target_table(dif_spark: SparkSession, jdbc_options: dict, d
         return is_table_created
 
 
-def load_target_table_cluster_columns(dif_spark: SparkSession, target_table_name: str, lg: logging.Logger = None) -> Optional[DataFrame]:
-    """
-    Extract clustering columns from the target table metadata.
-    Args:
-        dif_spark (SparkSession): Active Spark session.
-        target_table_name (str): Fully qualified target table name.
-        lg (logging.Logger): Logger object for logging errors and info messages.
-    Returns:
-        Optional[DataFrame]: DataFrame containing clustering column names and positions,
-                             or None if no clustering columns exist.
-    """
-    query_str = f"DESCRIBE EXTENDED {target_table_name}"
-    try:
-        # Execute the DESCRIBE EXTENDED query
-        df = exec_query(dif_spark, {}, query_str, lg)
-        if not df.head(1):
-            return None
-
-        # Filter to row containing clusteringColumns
-        lc_info = df.filter(df.col_name.contains("Table Properties")).select("data_type").head(1)
-
-        # Return None if no clustering columns are found
-        if not lc_info or not lc_info[0].data_type:
-            return None
-
-        lc_auto = None
-        lc_cols = None
-
-        # Extract clustering columns using a refined regex pattern
-        pattern = r"(clusterByAuto|clusteringColumns)=(\[(?:\[.*?\](?:,\[.*?\])*)\]|[^,\]]+)"
-        matches = re.findall(pattern, lc_info[0].data_type)
-
-        for key, val in matches:
-            if key == "clusterByAuto":
-                lc_auto = val.strip().lower()
-            elif key == "clusteringColumns":
-            # Example value: '[["BELNR"],["/SAPF15/STATUS"]]'
-                cleaned = val.strip("[]")
-                cleaned = cleaned.replace("[", "").replace("]", "").replace('"', "")
-                lc_cols = [c.strip() for c in cleaned.split(",") if c.strip()]
-
-        # when clusterByAuto is true contents of "clusteringColumns may not always be empty"
-        if lc_auto == 'true' or not lc_cols:
-            return None  # Return None if 'clusteringColumns' is empty or clusterByAuto is true
-
-        # Create DataFrame with clustering column names
-        df_cluster_columns = dif_spark.createDataFrame([Row(tgt_cluster_column_name=col.strip('"'), tgt_cluster_column_position=colid+1) for colid, col in enumerate(lc_cols)])
-        return df_cluster_columns
-    except Exception as err_text:
-        function_name = inspect.currentframe().f_code.co_name
-        if lg:
-            lg.error(f"Function: {function_name} Query: {query_str} Error: {err_text}")
-        else:
-            print(f"Function: {function_name} Query: {query_str} Error: {err_text}")
-        return None
-
-
 def load_target_table_columns(dif_spark: SparkSession, df_tbl: Row, lg: logging.Logger = None) -> Optional[DataFrame]:
     """
-    Load target table columns, including primary key and clustering column details.
+    Load target table columns, including primary key details. Clustering is read separately by
+    get_table_clustering (DESCRIBE DETAIL) in sync_liquid_cluster; the column map carries no cluster columns.
     Args:
         dif_spark (SparkSession): Active Spark session.
         df_tbl (Row): Metadata row containing table synchronization details.
@@ -930,13 +874,6 @@ def load_target_table_columns(dif_spark: SparkSession, df_tbl: Row, lg: logging.
     """
     query_str = ""
     try:
-        # Load clustering columns
-        target_table_name = f"{df_tbl.target_catalog}.{df_tbl.target_schema}.{df_tbl.target_table}"
-        df_cluster_cols = load_target_table_cluster_columns(dif_spark, target_table_name, lg)
-        if df_cluster_cols:
-            quoted_col = func.when(func.col("tgt_cluster_column_name").isNotNull() & (func.col("tgt_cluster_column_name") != ""), func.col("tgt_cluster_column_name")).otherwise(func.lit(None))
-            df_cluster_cols = df_cluster_cols.withColumn("tgt_cluster_column_name", quoted_col)
-
         # Query to retrieve target table columns and primary key details
         query_str = df_tbl.target_table_metadata_query.format(target_catalog=df_tbl.target_catalog,
                                                               target_schema=df_tbl.target_schema,
@@ -954,15 +891,8 @@ def load_target_table_columns(dif_spark: SparkSession, df_tbl: Row, lg: logging.
             func.col("tgt_column_name")).otherwise(func.lit(None))
         df_tgt = df_tgt.withColumn("tgt_column_name", quoted_col)
 
-        # If clustering columns exist, join with target table columns
-        if df_cluster_cols:
-            df_tgt_tbl_cols = df_tgt.join(df_cluster_cols, df_tgt["tgt_column_name"] == df_cluster_cols["tgt_cluster_column_name"], how="left")
-        else:
-            # Add empty clustering column fields if no clustering columns exist
-            df_tgt_tbl_cols = df_tgt.withColumn("tgt_cluster_column_name", func.lit(None).cast("String")).withColumn("tgt_cluster_column_position", func.lit(None).cast("Integer"))
-
         # Return ordered DataFrame by column position
-        df_tgt_tbl_cols = df_tgt_tbl_cols.orderBy(func.col("tgt_column_position")).cache()
+        df_tgt_tbl_cols = df_tgt.orderBy(func.col("tgt_column_position")).cache()
         df_tgt_tbl_cols.count()  ## force caching
         return df_tgt_tbl_cols
     except Exception as err_text:
@@ -989,7 +919,7 @@ def build_column_map(df_tbl2sync: Row, df_src: DataFrame, df_tgt: DataFrame, lg:
     """
 
     ## columns that make up df_column_map
-    required_cols = {"src_column_name", "src_column_position", "src_data_type", "src_null_status", "src_pk_column_name", "src_pk_column_position", "tgt_data_type", "tgt_null_status", "src_column_comment", "tgt_column_name", "tgt_column_position", "tgt_pk_column_name", "tgt_pk_column_position", "tgt_cluster_column_name", "tgt_cluster_column_position", "dml_action", "src_column_expression"}
+    required_cols = {"src_column_name", "src_column_position", "src_data_type", "src_null_status", "src_pk_column_name", "src_pk_column_position", "tgt_data_type", "tgt_null_status", "src_column_comment", "tgt_column_name", "tgt_column_position", "tgt_pk_column_name", "tgt_pk_column_position", "dml_action", "src_column_expression"}
 
     try:
         # Perform full join between source and target columns

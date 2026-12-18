@@ -2,8 +2,8 @@
 U12: unit tests for functions that had no direct unit test (review 2026-12-17, owner request).
 Covers the ones that run without real Spark: the secret-scope options, S3 upload, logging setup, JSON check,
 timestamp read and write, object-exists check, table properties, column tags, source timestamps and the Delta
-history helpers. build_column_map, load_target_table_columns, load_target_table_cluster_columns and
-load_source_table_columns depend on real DataFrame operations and stay covered by the Dev runs.
+history helpers. build_column_map, load_target_table_columns and load_source_table_columns depend on real
+DataFrame operations and are covered by the local PySpark tests in tests/spark (U13) and the Dev runs.
 Run: uv run --no-project --with pytest --with pandas pytest tests/unit -q
 """
 import json
