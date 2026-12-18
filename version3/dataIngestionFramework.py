@@ -366,34 +366,21 @@ def write_timestamp_value(dif_spark: SparkSession, df_tbl2sync: Row, sync_rec: d
 
 def get_source_system_option(scope_name: str) -> dict:
     """
-    Retrieves source system options based on the provided scope name.
+    JDBC connection options for the source system, read from the secret scope (Snowflake support removed,
+    fix plan 5.18).
     Args:
-        scope_name (str): Name of the secret scope
+        scope_name (str): Name of the secret scope, e.g. saphana-s4p
     Returns:
-        dict: Connection options for the source system
+        dict: JDBC options user, password, url and driver
     Raises:
-        ValueError: If the scope_name is unsupported.
+        Exception: from dbutils.secrets.get when the scope or a key does not exist
     """
-    # Common JDBC scopes
-    # Handle Snowflake separately
-    if scope_name == "snowflake":
-        return {
-                "sfAccountName": dbutils.secrets.get(scope=scope_name, key="account_name"),
-                "sfURL" : dbutils.secrets.get(scope=scope_name, key="account"),
-                "sfUser" : dbutils.secrets.get(scope=scope_name, key="user"),
-                "sfPassword" : dbutils.secrets.get(scope=scope_name, key="password"),
-                "sfDatabase" : dbutils.secrets.get(scope=scope_name, key="database"),
-                "sfSchema" : dbutils.secrets.get(scope=scope_name, key="schema"),
-                "sfWarehouse" : dbutils.secrets.get(scope=scope_name, key="warehouse"),
-                "sfSSL" : "on"
-               }    # If scope_name is unsupported
-    else:
-        return {
-                "user": dbutils.secrets.get(scope=scope_name, key="user"),
-                "password" : dbutils.secrets.get(scope=scope_name, key="password"),
-                "url" : dbutils.secrets.get(scope=scope_name, key="jdbc_url"),
-                "driver" : dbutils.secrets.get(scope=scope_name, key="jdbc_driver_class")
-               }
+    return {
+            "user": dbutils.secrets.get(scope=scope_name, key="user"),
+            "password" : dbutils.secrets.get(scope=scope_name, key="password"),
+            "url" : dbutils.secrets.get(scope=scope_name, key="jdbc_url"),
+            "driver" : dbutils.secrets.get(scope=scope_name, key="jdbc_driver_class")
+           }
 
 
 def load_source_table_columns(dif_spark: SparkSession, jdbc_options: dict, df_tbl2sync: Row, lg: logging.Logger = None) -> \

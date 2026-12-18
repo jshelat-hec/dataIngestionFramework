@@ -105,11 +105,12 @@ def test_u12_source_options_jdbc(monkeypatch):
         "url": "saphana-s4p:jdbc_url", "driver": "saphana-s4p:jdbc_driver_class"}
 
 
-def test_u12_source_options_snowflake(monkeypatch):
+def test_5_18_snowflake_options_removed(monkeypatch):
+    # fix plan 5.18 (owner, 2026-12-17): no Snowflake branch; every scope gives the four JDBC options
     monkeypatch.setattr(dif, "dbutils", SimpleNamespace(secrets=_Secrets()))
-    opts = dif.get_source_system_option("snowflake")
-    assert opts["sfUser"] == "snowflake:user" and opts["sfWarehouse"] == "snowflake:warehouse"
-    assert opts["sfSSL"] == "on" and "url" not in opts
+    assert set(dif.get_source_system_option("snowflake")) == {"user", "password", "url", "driver"}
+    source = open(dif.__file__, encoding="utf-8").read()
+    assert "sfURL" not in source and "sfWarehouse" not in source
 
 
 def test_u12_source_options_missing_secret_raises(monkeypatch):
