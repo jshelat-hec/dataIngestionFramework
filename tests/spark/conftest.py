@@ -6,7 +6,10 @@ systems are replaced: exec_query returns small DataFrames shaped like the HANA a
 results. They are kept apart from tests/unit, which run without Java.
 
 Run (PowerShell, from the repo root):
-    uv run --no-project --with "pyspark>=4.0,<4.1" --with pytest --with pandas pytest tests/spark -q
+    uv run --no-project --with "pyspark>=4.0,<4.1" --with "delta-spark>=4.0,<4.1" --with pytest --with pandas pytest tests/spark -q
+Without delta-spark the local Delta de-dup tests are skipped; the rest run. On Windows they are also skipped
+when Hadoop's native hadoop.dll is missing (Delta fails with UnsatisfiedLinkError NativeIO$Windows.access0);
+winutils.exe alone is not enough. On Linux or macOS no native library is needed.
 
 Java: PySpark 4.0 needs Java 17 or 21. JAVA_HOME is set for this test run only, from DIF_SPARK_JAVA_HOME if set,
 else from the newest JDK 21 or 17 under C:\\Program Files\\Eclipse Adoptium. SPARK_HOME is cleared for this run so
@@ -78,15 +81,55 @@ import pytest  # noqa: E402
 pytest.importorskip("pyspark")
 
 
+def _delta_available():
+    try:
+        import delta  # noqa: F401  (delta-spark, not the stand-in)
+        return hasattr(delta, "configure_spark_with_delta_pip")
+    except Exception:
+        return False
+
+
+def _windows_hadoop_native_missing():
+    # Delta lists table files through Hadoop's local file system, which on Windows calls the native library
+    # hadoop.dll (NativeIO$Windows.access0). winutils.exe alone is not enough.
+    if os.name != "nt":
+        return False
+    dirs = [os.path.join(os.environ.get("HADOOP_HOME", ""), "bin")] + os.environ.get("PATH", "").split(os.pathsep)
+    return not any(os.path.isfile(os.path.join(d, "hadoop.dll")) for d in dirs if d)
+
+
+DELTA_INSTALLED = _delta_available()
+DELTA_BLOCKED = DELTA_INSTALLED and _windows_hadoop_native_missing()
+DELTA = DELTA_INSTALLED and not DELTA_BLOCKED
+
+
 @pytest.fixture(scope="session")
-def spark():
+def spark(tmp_path_factory):
     from pyspark.sql import SparkSession
-    session = (SparkSession.builder.master("local[1]").appName("dif-version3-spark-tests")
+    builder = (SparkSession.builder.master("local[1]").appName("dif-version3-spark-tests")
                .config("spark.ui.enabled", "false")
                .config("spark.sql.shuffle.partitions", "1")
                .config("spark.driver.host", "127.0.0.1")
                .config("spark.driver.bindAddress", "127.0.0.1")
-               .getOrCreate())
+               .config("spark.sql.warehouse.dir", str(tmp_path_factory.mktemp("warehouse"))))
+    if DELTA:
+        # local Delta tables for the de-dup tests; the Delta jars are fetched from Maven on first use
+        from delta import configure_spark_with_delta_pip
+        builder = configure_spark_with_delta_pip(
+            builder.config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
+                   .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog"))
+    session = builder.getOrCreate()
     session.sparkContext.setLogLevel("ERROR")
     yield session
     session.stop()
+
+
+@pytest.fixture
+def delta_spark(spark):
+    """The session, for tests that need Delta tables; skipped when delta-spark is not installed."""
+    if DELTA_BLOCKED:
+        pytest.skip("Delta needs Hadoop's Windows native library: hadoop.dll not found in %HADOOP_HOME%\\bin or "
+                    "on PATH (winutils.exe alone is not enough)")
+    if not DELTA:
+        pytest.skip("delta-spark not installed; run with --with \"delta-spark>=4.0,<4.1\"")
+    return spark
