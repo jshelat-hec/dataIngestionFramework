@@ -201,7 +201,7 @@ flowchart TD
 
 ### `dedup_target_table` (2049)
 
-Whole table on every sync, also when no rows were loaded (item 2.5). The older copies are removed with `MERGE ... WHEN MATCHED THEN DELETE` (item 2.6), which open-source Delta and Databricks both accept.
+Whole table on every sync, also when no rows were loaded (item 2.5). The older copies are removed with `MERGE ... WHEN MATCHED THEN DELETE` (item 2.6), which open-source Delta and Databricks both accept. Duplicates are found with `row_number()` and `max()` over the key, never `GROUP BY` or `DISTINCT` on the key: the primary keys are declared `RELY`, and Databricks then removes `GROUP BY <key> HAVING count(*) > 1` from the plan.
 
 ```mermaid
 flowchart TD
@@ -211,7 +211,7 @@ flowchart TD
     D2 --> D3{"found?"}
     D3 -- no --> SKW["warning, skip, return True"]
     D3 -- yes --> Q["build_dedup_queries (1997)"]
-    Q --> V["temp view: one row per duplicate key<br/>max(ts), count(*) (2.6)"]
+    Q --> V["temp view: one row per duplicate key<br/>row_number() and max() over the key (2.6)"]
     V --> ST["stats: rows_to_delete, tied_keys<br/>(ties: warning, kept)"]
     ST --> R{"rows_to_delete > 0?"}
     R -- no --> NTD["log: Nothing to dedup"]

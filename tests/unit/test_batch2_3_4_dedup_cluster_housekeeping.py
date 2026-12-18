@@ -154,25 +154,39 @@ def test_3_2_failed_alter_returns_false_and_logs(caplog):
 
 # ---------------------------------------------------------------- 2.1 / D3: de-dup SQL
 
-STATS = "SELECT coalesce(sum(dif_older)"          # prefix of the de-dup count query (2.6)
+STATS = "SELECT count_if(dif_rn > 1"              # prefix of the de-dup count query (2.6)
 
 
-def test_2_1_queries_keep_newest_copy_and_never_use_row_number():
+def test_2_1_queries_keep_newest_copy():
     q = dif.build_dedup_queries("c.s.t1", "v", ["MANDT", "/PRA/DOC_NO"], "`zdtim_created_utc`")
     merge = " ".join(q["merge"].split())
     assert "tgt.`zdtim_created_utc` < dup.dif_max_ts" in merge           # only copies older than the newest
     assert "tgt.`MANDT` = dup.`MANDT` AND tgt.`/PRA/DOC_NO` = dup.`/PRA/DOC_NO`" in merge
     view = " ".join(q["view"].split())
-    assert "max(tgt.`zdtim_created_utc`) AS dif_max_ts" in view
-    assert "GROUP BY tgt.`MANDT`, tgt.`/PRA/DOC_NO` HAVING count(*) > 1" in view
-    assert "ROW_NUMBER" not in (view + merge).upper()
+    assert ("row_number() OVER (PARTITION BY tgt.`MANDT`, tgt.`/PRA/DOC_NO` ORDER BY tgt.`zdtim_created_utc` DESC) "
+            "AS dif_rn") in view
+    assert "max(tgt.`zdtim_created_utc`) OVER (PARTITION BY tgt.`MANDT`, tgt.`/PRA/DOC_NO`) AS dif_max_ts" in view
+    assert view.endswith("WHERE dif_rn = 2")                                # one source row per duplicate key
+
+
+def test_2_6_no_group_by_or_distinct_on_the_key():
+    # RELY primary keys: Databricks drops "GROUP BY <key> HAVING count(*) > 1" and turns count(DISTINCT <key>)
+    # into count(*) (Dev bseg, 2026-12-18); the de-dup must use window functions only
+    q = dif.build_dedup_queries("c.s.t1", "v", ["MANDT", "BELNR"], "`zdtim_created_utc`")
+    for name, text in q.items():
+        upper = " ".join(text.split()).upper()
+        assert "GROUP BY" not in upper and "DISTINCT" not in upper and "HAVING" not in upper, name
 
 
 def test_2_5_view_covers_the_whole_table():
     # fix plan 2.5 (owner, 2026-12-17): every row of the table is checked, as in version 2
-    view = " ".join(dif.build_dedup_queries("c.s.t1", "v", ["K"], "`ts`")["view"].split())
-    assert "FROM c.s.t1 AS tgt GROUP BY tgt.`K` HAVING count(*) > 1" in view
-    assert "WHERE" not in view.upper() and "unix_micros" not in view and "new." not in view
+    q = dif.build_dedup_queries("c.s.t1", "v", ["K"], "`ts`")
+    view = " ".join(q["view"].split())
+    stats = " ".join(q["stats"].split())
+    for text in (view, stats):
+        inner = text[text.index("FROM ("):]
+        assert "FROM c.s.t1 AS tgt )" in inner                           # no filter on the table rows
+    assert "unix_micros" not in view + stats and "new." not in view + stats
 
 
 def test_2_6_merge_deletes_older_copies_and_compares_only_key_and_timestamp():
@@ -186,10 +200,9 @@ def test_2_6_merge_deletes_older_copies_and_compares_only_key_and_timestamp():
 
 def test_2_1_stats_counts_rows_to_delete_and_ties():
     stats = " ".join(dif.build_dedup_queries("c.s.t1", "v", ["K"], "`ts`")["stats"].split())
-    assert stats.startswith("SELECT coalesce(sum(dif_older), 0) AS rows_to_delete, count_if(dif_newest > 1) AS tied_keys")
-    assert "count_if(tgt.`ts` < dup.dif_max_ts) AS dif_older" in stats
-    assert "count_if(tgt.`ts` = dup.dif_max_ts) AS dif_newest" in stats
-    assert "JOIN v AS dup ON tgt.`K` = dup.`K` GROUP BY tgt.`K`" in stats
+    assert stats.startswith("SELECT count_if(dif_rn > 1 AND dif_row_ts < dif_max_ts) AS rows_to_delete, "
+                            "count_if(dif_rn = 2 AND dif_row_ts = dif_max_ts) AS tied_keys")
+    assert "row_number() OVER (PARTITION BY tgt.`K` ORDER BY tgt.`ts` DESC) AS dif_rn" in stats
 
 
 def _patch_dedup(monkeypatch, pk=("K",), ts="`ts`", metrics=None, calls=None):

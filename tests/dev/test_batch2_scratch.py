@@ -65,6 +65,15 @@ rows = [  # key, val, created
 ]
 values = ", ".join(f"('{k}', {k2}, '{v}', TIMESTAMP'{ts}', TIMESTAMP'{ts}')" for k, k2, v, ts in rows)
 spark.sql(f"INSERT INTO {dedup_table} VALUES {values}")
+# 2.6: a RELY primary key, as on the real target tables (create_target_table_pkey adds RELY). With it Databricks
+# treats the key as unique and removes "GROUP BY <key> HAVING count(*) > 1"; the de-dup must still find the copies.
+spark.sql(f"ALTER TABLE {dedup_table} ADD CONSTRAINT zz_dif_dedup_test_pk PRIMARY KEY (`K1`, `/X/K2`) RELY")
+groupby_dups = spark.sql(f"SELECT count(*) FROM (SELECT `K1`, `/X/K2` FROM {dedup_table} "
+                         f"GROUP BY `K1`, `/X/K2` HAVING count(*) > 1)").first()[0]
+expr_dups = spark.sql(f"SELECT count(*) FROM (SELECT concat_ws(chr(0), `K1`, cast(`/X/K2` AS string)) AS k "
+                      f"FROM {dedup_table} GROUP BY concat_ws(chr(0), `K1`, cast(`/X/K2` AS string)) "
+                      f"HAVING count(*) > 1)").first()[0]
+checks["I3_rely_key_hides_group_by_duplicates"] = groupby_dups == 0 and expr_dups == 3   # A, B, D
 
 column_map = spark.createDataFrame([
     Row(src_column_name="K1", tgt_column_name="K1", tgt_column_position=1, tgt_pk_column_name="K1", tgt_pk_column_position=1, dml_action=None),

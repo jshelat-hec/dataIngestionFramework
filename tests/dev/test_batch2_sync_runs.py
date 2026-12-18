@@ -100,12 +100,15 @@ for run_no in range(1, runs + 1):
         dup_keys = None
         if pk and ts:
             # fix plan 2.5: de-dup checks the whole table, so no key anywhere in it may keep an older copy
-            # (copies sharing the newest timestamp are ties and are kept on purpose)
-            pk_list = ", ".join(f"`{c}`" for c in pk)
+            # (copies sharing the newest timestamp are ties and are kept on purpose).
+            # 2.6: grouped by an expression of the key, not the key columns: the primary key is RELY, and
+            # Databricks removes "GROUP BY <key> HAVING count(*) > 1" for it (this check returned 0 on bseg while
+            # 6,380,728 older copies existed). The de-dup itself uses window functions.
+            key_expr = "concat_ws(chr(0), " + ", ".join(f"cast(`{c}` AS string)" for c in pk) + ")"
             dup_keys = spark.sql(f"""
                 SELECT count(*) FROM (
-                    SELECT {pk_list} FROM {name}
-                    GROUP BY {pk_list} HAVING count(*) > 1 AND min(`{ts}`) < max(`{ts}`))""").first()[0]
+                    SELECT {key_expr} AS k FROM {name}
+                    GROUP BY {key_expr} HAVING count(*) > 1 AND min(`{ts}`) < max(`{ts}`))""").first()[0]
 
         t_checks = {
             "completed": parsed.get(name, {}).get("Sync Status") == "completed",

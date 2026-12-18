@@ -1994,6 +1994,11 @@ def build_dedup_queries(target_table_name: str, dup_view_name: str, pk_column_na
     The older copies are removed with MERGE ... WHEN MATCHED THEN DELETE (fix plan 2.6), not DELETE ... WHERE
     EXISTS: open-source Delta rejects any subquery in a DELETE condition, while both it and Databricks accept the
     MERGE. The view has one row per duplicate key, so each target row matches at most one view row.
+
+    Duplicates are found with row_number() and max() over the key, never with GROUP BY <key> or DISTINCT <key>
+    (fix plan 2.6, owner 2026-12-18). Target primary keys are declared RELY, so Databricks treats the key as
+    unique and removes "GROUP BY <key> HAVING count(*) > 1" from the plan (it returned 0 on Dev bseg while
+    6,380,728 older copies existed). The window functions are not rewritten.
     Args:
         target_table_name (str): fully qualified target table name
         dup_view_name (str): name of the temporary view
@@ -2003,29 +2008,31 @@ def build_dedup_queries(target_table_name: str, dup_view_name: str, pk_column_na
         dict: "view", "stats" and "merge" SQL statements
     """
     quoted = [f"`{c}`" for c in pk_column_names]
+    pk_list = ", ".join(quoted)
     tgt_pk_list = ", ".join(f"tgt.{c}" for c in quoted)
 
     def join(left: str, right: str) -> str:
         return " AND ".join(f"{left}.{c} = {right}.{c}" for c in quoted)
 
-    # one row per key that has more than one row, with its newest timestamp
+    # every row with its rank in its key (newest first) and the key's newest timestamp
+    ranked = f"""
+            SELECT {tgt_pk_list}, tgt.{ts_column} AS dif_row_ts,
+                   row_number() OVER (PARTITION BY {tgt_pk_list} ORDER BY tgt.{ts_column} DESC) AS dif_rn,
+                   max(tgt.{ts_column}) OVER (PARTITION BY {tgt_pk_list}) AS dif_max_ts
+            FROM {target_table_name} AS tgt"""
+    # one row per key that has more than one row (its second-newest row), with the key's newest timestamp
     view = f"""
         CREATE OR REPLACE TEMPORARY VIEW {dup_view_name} AS
-        SELECT {tgt_pk_list}, max(tgt.{ts_column}) AS dif_max_ts, count(*) AS dif_copies
-        FROM {target_table_name} AS tgt
-        GROUP BY {tgt_pk_list}
-        HAVING count(*) > 1
+        SELECT {pk_list}, dif_max_ts
+        FROM ({ranked}
+        )
+        WHERE dif_rn = 2
     """
-    # rows older than their key's newest copy, and keys whose newest timestamp is shared by more than one row
+    # rows older than their key's newest copy, and keys whose two newest rows share the newest timestamp
     stats = f"""
-        SELECT coalesce(sum(dif_older), 0) AS rows_to_delete, count_if(dif_newest > 1) AS tied_keys
-        FROM (
-            SELECT {tgt_pk_list},
-                   count_if(tgt.{ts_column} < dup.dif_max_ts) AS dif_older,
-                   count_if(tgt.{ts_column} = dup.dif_max_ts) AS dif_newest
-            FROM {target_table_name} AS tgt
-            JOIN {dup_view_name} AS dup ON {join("tgt", "dup")}
-            GROUP BY {tgt_pk_list}
+        SELECT count_if(dif_rn > 1 AND dif_row_ts < dif_max_ts) AS rows_to_delete,
+               count_if(dif_rn = 2 AND dif_row_ts = dif_max_ts) AS tied_keys
+        FROM ({ranked}
         )
     """
     merge = f"""
