@@ -154,79 +154,107 @@ def test_3_2_failed_alter_returns_false_and_logs(caplog):
 
 # ---------------------------------------------------------------- 2.1 / D3: de-dup SQL
 
+STATS = "SELECT coalesce(sum(dif_older)"          # prefix of the de-dup count query (2.6)
+
+
 def test_2_1_queries_keep_newest_copy_and_never_use_row_number():
     q = dif.build_dedup_queries("c.s.t1", "v", ["MANDT", "/PRA/DOC_NO"], "`zdtim_created_utc`")
-    delete = " ".join(q["delete"].split())
-    assert "tgt.`zdtim_created_utc` < dup.dif_max_ts" in delete          # only copies older than the newest
-    assert "dup.dif_copies > 1" in delete
-    assert "tgt.`MANDT` = dup.`MANDT` AND tgt.`/PRA/DOC_NO` = dup.`/PRA/DOC_NO`" in delete
+    merge = " ".join(q["merge"].split())
+    assert "tgt.`zdtim_created_utc` < dup.dif_max_ts" in merge           # only copies older than the newest
+    assert "tgt.`MANDT` = dup.`MANDT` AND tgt.`/PRA/DOC_NO` = dup.`/PRA/DOC_NO`" in merge
     view = " ".join(q["view"].split())
-    assert "max(tgt.`zdtim_created_utc`) OVER (PARTITION BY tgt.`MANDT`, tgt.`/PRA/DOC_NO`)" in view
-    assert "ROW_NUMBER" not in view.upper()
+    assert "max(tgt.`zdtim_created_utc`) AS dif_max_ts" in view
+    assert "GROUP BY tgt.`MANDT`, tgt.`/PRA/DOC_NO` HAVING count(*) > 1" in view
+    assert "ROW_NUMBER" not in (view + merge).upper()
 
 
 def test_2_5_view_covers_the_whole_table():
     # fix plan 2.5 (owner, 2026-12-17): every row of the table is checked, as in version 2
     view = " ".join(dif.build_dedup_queries("c.s.t1", "v", ["K"], "`ts`")["view"].split())
-    assert view.endswith("FROM c.s.t1 AS tgt")
+    assert "FROM c.s.t1 AS tgt GROUP BY tgt.`K` HAVING count(*) > 1" in view
     assert "WHERE" not in view.upper() and "unix_micros" not in view and "new." not in view
 
 
-def test_2_5_queries_compare_only_key_and_insert_timestamp():
-    # no cluster-column join (the version 2 bug); only the key columns and the insert timestamp
+def test_2_6_merge_deletes_older_copies_and_compares_only_key_and_timestamp():
+    # 2.6: MERGE ... WHEN MATCHED THEN DELETE (open-source Delta rejects subqueries in DELETE); no cluster columns
     q = dif.build_dedup_queries("c.s.t1", "v", ["MANDT", "BELNR"], "`zdtim_created_utc`")
-    delete = " ".join(q["delete"].split())
-    where = delete.split("WHERE", 2)[2]
-    assert where.strip().startswith("tgt.`MANDT` = dup.`MANDT` AND tgt.`BELNR` = dup.`BELNR` AND dup.dif_copies > 1 "
-                                    "AND tgt.`zdtim_created_utc` < dup.dif_max_ts")
-    assert where.count(" = ") == 2
+    merge = " ".join(q["merge"].split())
+    assert merge == ("MERGE INTO c.s.t1 AS tgt USING v AS dup ON tgt.`MANDT` = dup.`MANDT` AND tgt.`BELNR` = dup.`BELNR` "
+                     "AND tgt.`zdtim_created_utc` < dup.dif_max_ts WHEN MATCHED THEN DELETE")
+    assert "delete" not in q and "EXISTS" not in merge.upper()
 
 
-def test_2_1_stats_counts_ties():
+def test_2_1_stats_counts_rows_to_delete_and_ties():
     stats = " ".join(dif.build_dedup_queries("c.s.t1", "v", ["K"], "`ts`")["stats"].split())
-    assert "count_if(dif_copies > 1 AND dif_row_ts < dif_max_ts) AS rows_to_delete" in stats
-    assert "dif_row_ts = dif_max_ts GROUP BY `K` HAVING count(*) > 1" in stats
+    assert stats.startswith("SELECT coalesce(sum(dif_older), 0) AS rows_to_delete, count_if(dif_newest > 1) AS tied_keys")
+    assert "count_if(tgt.`ts` < dup.dif_max_ts) AS dif_older" in stats
+    assert "count_if(tgt.`ts` = dup.dif_max_ts) AS dif_newest" in stats
+    assert "JOIN v AS dup ON tgt.`K` = dup.`K` GROUP BY tgt.`K`" in stats
 
 
-def _patch_dedup(monkeypatch, pk=("K",), ts="`ts`", metrics=None):
+def _patch_dedup(monkeypatch, pk=("K",), ts="`ts`", metrics=None, calls=None):
     monkeypatch.setattr(dif, "get_tgt_pkey_column_names", lambda m: list(pk))
     monkeypatch.setattr(dif, "get_insert_timestamp_column", lambda m: ts)
-    monkeypatch.setattr(dif, "get_operation_metrics_on_target_table",
-                        lambda *a, **k: dict(metrics or {"numDeletedRows": "3"}))
+
+    def fake_metrics(spark, table, metric_filter=None, lg=None):
+        if calls is not None:
+            calls.append(metric_filter)
+        return dict(metrics or {"numTargetRowsDeleted": "3", "numTargetRowsMatchedDeleted": "3"})
+    monkeypatch.setattr(dif, "get_operation_metrics_on_target_table", fake_metrics)
 
 
 def test_2_1_dedup_deletes_and_records_counts(monkeypatch, caplog):
-    _patch_dedup(monkeypatch)
-    spark = _FakeSpark({"SELECT count_if": [_Row(rows_to_delete=3, tied_keys=1)]})
+    calls = []
+    _patch_dedup(monkeypatch, calls=calls)
+    spark = _FakeSpark({STATS: [_Row(rows_to_delete=3, tied_keys=1)]})
     sync_rec = {"records_inserted": 10}
     lg = logging.getLogger("t21a")
     with caplog.at_level(logging.INFO, logger="t21a"):
         assert dif.dedup_target_table(spark, _tbl(), None, lg, sync_rec) is True
-    assert any(q.startswith("DELETE FROM c.s.t1") for q in spark.queries)
+    assert any(q.startswith("MERGE INTO c.s.t1 AS tgt") and q.endswith("WHEN MATCHED THEN DELETE") for q in spark.queries)
+    assert not any(q.startswith("DELETE") for q in spark.queries)
+    assert calls == ["MERGE"]                                   # 2.6: metrics of the MERGE commit
     assert sync_rec["dedup_rows_deleted"] == 3 and sync_rec["dedup_tied_keys"] == 1
     assert "1 key(s) have more than one copy" in caplog.text
-    assert "Deduplication Metrics:" in caplog.text
+    assert '"numTargetRowsDeleted": "3"' in caplog.text
     assert "dedup_time_in_minutes" in caplog.text
 
 
-def test_2_1_dedup_nothing_to_delete_runs_no_delete(monkeypatch):
+def test_2_6_dedup_rows_deleted_falls_back_to_the_count(monkeypatch):
+    _patch_dedup(monkeypatch, metrics={"executionTimeMs": "10"})      # MERGE commit without the delete metric
+    spark = _FakeSpark({STATS: [_Row(rows_to_delete=5, tied_keys=0)]})
+    sync_rec = {}
+    assert dif.dedup_target_table(spark, _tbl(), None, None, sync_rec) is True
+    assert sync_rec["dedup_rows_deleted"] == 5
+
+
+def test_2_6_parser_reads_merge_and_older_delete_metrics():
+    patterns = {"sync_start": "Sync started for table:", "sync_end": "Sync completed for table:"}
+    base = ("Sync started for table: c.s.t1\nDeduplication Metrics: {metrics}\n"
+            "Sync completed for table: c.s.t1\n")
+    new = dif.parse_sync_log_segment(base.format(metrics=json.dumps({"numTargetRowsDeleted": "7"})), patterns)
+    old = dif.parse_sync_log_segment(base.format(metrics=json.dumps({"numDeletedRows": "4"})), patterns)
+    assert new["Deduplicated Rows"] == "7" and old["Deduplicated Rows"] == "4"
+
+
+def test_2_1_dedup_nothing_to_delete_runs_no_merge(monkeypatch):
     _patch_dedup(monkeypatch)
-    spark = _FakeSpark({"SELECT count_if": [_Row(rows_to_delete=0, tied_keys=0)]})
+    spark = _FakeSpark({STATS: [_Row(rows_to_delete=0, tied_keys=0)]})
     sync_rec = {"records_inserted": 10}
     assert dif.dedup_target_table(spark, _tbl(), None, None, sync_rec) is True
-    assert not any(q.startswith("DELETE") for q in spark.queries)
+    assert not any(q.startswith(("MERGE", "DELETE")) for q in spark.queries)
     assert sync_rec["dedup_rows_deleted"] == 0
 
 
 def test_2_5_dedup_runs_when_no_rows_loaded(monkeypatch):
     # a run that loads nothing still removes duplicates left by an earlier failed de-dup
     _patch_dedup(monkeypatch)
-    spark = _FakeSpark({"SELECT count_if": [_Row(rows_to_delete=2, tied_keys=0)]})
+    spark = _FakeSpark({STATS: [_Row(rows_to_delete=2, tied_keys=0)]})
     sync_rec = {"records_inserted": 0}
     assert dif.dedup_target_table(spark, _tbl(), None, None, sync_rec) is True
     assert spark.queries[0].startswith("CREATE OR REPLACE TEMPORARY VIEW")
-    assert any(q.startswith("DELETE FROM c.s.t1") for q in spark.queries)
-    assert sync_rec["dedup_rows_deleted"] == 3        # from the DELETE metrics
+    assert any(q.startswith("MERGE INTO c.s.t1") for q in spark.queries)
+    assert sync_rec["dedup_rows_deleted"] == 3        # from the MERGE metrics
 
 
 def test_2_5_load_start_no_longer_recorded():
@@ -249,7 +277,7 @@ def test_2_1_dedup_failure_returns_false(monkeypatch):
 
 def test_2_1_view_name_is_a_valid_identifier(monkeypatch):
     _patch_dedup(monkeypatch)
-    spark = _FakeSpark({"SELECT count_if": [_Row(rows_to_delete=0, tied_keys=0)]})
+    spark = _FakeSpark({STATS: [_Row(rows_to_delete=0, tied_keys=0)]})
     dif.dedup_target_table(spark, _tbl(target_table="/pra/acc-doc"), None, None, {"records_inserted": 1})
     assert spark.queries[0].startswith("CREATE OR REPLACE TEMPORARY VIEW dif_dupkeys__pra_acc_doc AS")
 

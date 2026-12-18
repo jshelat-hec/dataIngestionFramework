@@ -4,7 +4,7 @@ U13: de-dup on real Spark. The first two tests run the de-dup SQL from build_ded
 Windows, Hadoop's hadoop.dll; skipped otherwise).
 Same data as the Dev scratch test I3 (tests/dev/test_batch2_scratch.py, run 657543865840613): the whole table is
 checked (item 2.5), the newest copy of each key is kept, copies that share the newest timestamp are kept as a tie,
-and the DELETE metrics come from the real Delta history.
+and the metrics of the de-dup MERGE (fix plan 2.6) come from the real Delta history.
 """
 import logging
 from types import SimpleNamespace
@@ -54,7 +54,8 @@ def _remaining(spark):
 
 
 def _deletes(spark):
-    return spark.sql(f"DESCRIBE HISTORY {TABLE}").filter("operation = 'DELETE'").collect()
+    # de-dup commits: MERGE ... WHEN MATCHED THEN DELETE since fix plan 2.6
+    return spark.sql(f"DESCRIBE HISTORY {TABLE}").filter("operation = 'MERGE'").collect()
 
 
 EXPECTED = sorted([("A", 1, "a-new2"), ("B", 1, "b-tie1"), ("B", 1, "b-tie2"), ("C", 1, "c-only"),
@@ -86,10 +87,11 @@ def test_u13_dedup_sql_counts_rows_to_delete_and_ties(dedup_rows):
 
 
 def test_u13_dedup_sql_deletes_exactly_the_older_copies(dedup_rows):
-    # the DELETE's WHERE clause, run as a SELECT: the rows it would remove
+    # the MERGE's ON condition, run as a join: the target rows it matches and deletes
     spark, q = dedup_rows
-    select = q["delete"].replace("DELETE FROM zz_dif_dedup_rows AS tgt", "SELECT tgt.val FROM zz_dif_dedup_rows AS tgt")
-    assert select != q["delete"]
+    merge = " ".join(q["merge"].split())
+    on = merge.split(" ON ", 1)[1].split(" WHEN MATCHED", 1)[0]
+    select = f"SELECT tgt.val FROM zz_dif_dedup_rows AS tgt JOIN dif_dupkeys_zz_dif_dedup_rows AS dup ON {on}"
     assert sorted(r.val for r in spark.sql(select).collect()) == ["a-new1", "a-old", "b-old", "d-old1"]
     kept = {v for _, _, v, _ in ROWS} - {"a-new1", "a-old", "b-old", "d-old1"}
     assert kept == {v for _, _, v in EXPECTED}
@@ -106,7 +108,7 @@ def test_u13_dedup_whole_table_keeps_newest_and_ties(dedup_table, caplog):
     assert _remaining(spark) == EXPECTED
     assert sync_rec["dedup_rows_deleted"] == 4 and sync_rec["dedup_tied_keys"] == 1
     assert "1 key(s) have more than one copy with the same newest" in caplog.text
-    assert '"numDeletedRows": "4"' in caplog.text                     # metrics from the real Delta history
+    assert '"numTargetRowsDeleted": "4"' in caplog.text               # MERGE metrics from the real Delta history
     assert len(_deletes(spark)) == 1
     assert spark.catalog.listTables("default") is not None
     assert "dif_dupkeys_zz_dif_dedup_local" not in [t.name for t in spark.catalog.listTables()]   # view dropped

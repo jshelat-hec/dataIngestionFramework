@@ -1990,47 +1990,52 @@ def build_dedup_queries(target_table_name: str, dup_view_name: str, pk_column_na
     than one row. For each duplicate key the copies older than the newest copy (by ts_column) are deleted.
     Copies that share the newest timestamp are kept and counted as ties, so a key never loses all its rows (D3).
     Only primary key columns and ts_column are compared (no cluster columns).
+
+    The older copies are removed with MERGE ... WHEN MATCHED THEN DELETE (fix plan 2.6), not DELETE ... WHERE
+    EXISTS: open-source Delta rejects any subquery in a DELETE condition, while both it and Databricks accept the
+    MERGE. The view has one row per duplicate key, so each target row matches at most one view row.
     Args:
         target_table_name (str): fully qualified target table name
         dup_view_name (str): name of the temporary view
         pk_column_names (List[str]): primary key column names without quotes, in key order
         ts_column (str): quoted insert timestamp column, e.g. "`zdtim_created_utc`"
     Returns:
-        dict: "view", "stats" and "delete" SQL statements
+        dict: "view", "stats" and "merge" SQL statements
     """
     quoted = [f"`{c}`" for c in pk_column_names]
-    pk_list = ", ".join(quoted)
     tgt_pk_list = ", ".join(f"tgt.{c}" for c in quoted)
 
     def join(left: str, right: str) -> str:
         return " AND ".join(f"{left}.{c} = {right}.{c}" for c in quoted)
 
+    # one row per key that has more than one row, with its newest timestamp
     view = f"""
         CREATE OR REPLACE TEMPORARY VIEW {dup_view_name} AS
-        SELECT {tgt_pk_list}, tgt.{ts_column} AS dif_row_ts,
-               max(tgt.{ts_column}) OVER (PARTITION BY {tgt_pk_list}) AS dif_max_ts,
-               count(*) OVER (PARTITION BY {tgt_pk_list}) AS dif_copies
+        SELECT {tgt_pk_list}, max(tgt.{ts_column}) AS dif_max_ts, count(*) AS dif_copies
         FROM {target_table_name} AS tgt
+        GROUP BY {tgt_pk_list}
+        HAVING count(*) > 1
     """
+    # rows older than their key's newest copy, and keys whose newest timestamp is shared by more than one row
     stats = f"""
-        SELECT
-            count_if(dif_copies > 1 AND dif_row_ts < dif_max_ts) AS rows_to_delete,
-            (SELECT count(*) FROM (
-                SELECT {pk_list} FROM {dup_view_name}
-                WHERE dif_copies > 1 AND dif_row_ts = dif_max_ts
-                GROUP BY {pk_list} HAVING count(*) > 1)) AS tied_keys
-        FROM {dup_view_name}
-    """
-    delete = f"""
-        DELETE FROM {target_table_name} AS tgt
-        WHERE EXISTS (
-            SELECT 1 FROM {dup_view_name} AS dup
-            WHERE {join("tgt", "dup")}
-              AND dup.dif_copies > 1
-              AND tgt.{ts_column} < dup.dif_max_ts
+        SELECT coalesce(sum(dif_older), 0) AS rows_to_delete, count_if(dif_newest > 1) AS tied_keys
+        FROM (
+            SELECT {tgt_pk_list},
+                   count_if(tgt.{ts_column} < dup.dif_max_ts) AS dif_older,
+                   count_if(tgt.{ts_column} = dup.dif_max_ts) AS dif_newest
+            FROM {target_table_name} AS tgt
+            JOIN {dup_view_name} AS dup ON {join("tgt", "dup")}
+            GROUP BY {tgt_pk_list}
         )
     """
-    return {"view": view, "stats": stats, "delete": delete}
+    merge = f"""
+        MERGE INTO {target_table_name} AS tgt
+        USING {dup_view_name} AS dup
+        ON {join("tgt", "dup")}
+           AND tgt.{ts_column} < dup.dif_max_ts
+        WHEN MATCHED THEN DELETE
+    """
+    return {"view": view, "stats": stats, "merge": merge}
 
 
 def dedup_target_table(dif_spark: SparkSession, df_tbl2sync: Row, df_column_map, lg: logging.Logger = None,
@@ -2063,13 +2068,13 @@ def dedup_target_table(dif_spark: SparkSession, df_tbl2sync: Row, df_column_map,
             log_message(lg, "warning", f"No insert audit column for table {target_table_name}; deduplication skipped.")
             return True
 
-        # "tgt" is the table being deduped, "dup" is the view of all its rows with the per-key newest timestamp
+        # "tgt" is the table being deduped, "dup" is the view of its duplicate keys with their newest timestamp
         queries = build_dedup_queries(target_table_name, dup_view_name, pk_column_names, ts_column)
 
         start_datetime = datetime.now()
         log_message(lg, "info", f"Deduplication for {target_table_name} started.")
 
-        # Step 1: view of the rows for the keys to check
+        # Step 1: view of the duplicate keys
         query_str = queries["view"]
         exec_query(dif_spark, {}, query_str, lg, raise_on_error=True)
 
@@ -2083,12 +2088,12 @@ def dedup_target_table(dif_spark: SparkSession, df_tbl2sync: Row, df_column_map,
             log_message(lg, "warning", f"Deduplication for {target_table_name}: {tied_keys} key(s) have more than one "
                                        f"copy with the same newest {ts_column}; those copies are kept.")
 
-        # Step 3: delete the older copies
+        # Step 3: delete the older copies (MERGE ... WHEN MATCHED THEN DELETE, fix plan 2.6)
         if rows_to_delete > 0:
-            query_str = queries["delete"]
+            query_str = queries["merge"]
             exec_query(dif_spark, {}, query_str, lg, raise_on_error=True)
-            operation_metrics = get_operation_metrics_on_target_table(dif_spark, target_table_name, "DELETE", lg)
-            sync_rec["dedup_rows_deleted"] = int(operation_metrics.get("numDeletedRows", rows_to_delete) or 0)
+            operation_metrics = get_operation_metrics_on_target_table(dif_spark, target_table_name, "MERGE", lg)
+            sync_rec["dedup_rows_deleted"] = int(operation_metrics.get("numTargetRowsDeleted", rows_to_delete) or 0)
             if operation_metrics:
                 dedup_metrics = operation_metrics.copy()
                 dedup_metrics["target_object_name"] = target_table_name  ## to help parse the log
@@ -2256,7 +2261,8 @@ def parse_sync_log_segment(segment: str, log_regex_pattern: dict) -> dict:
     # Deduplication Metrics
     dedup = extract_json_after(segment, "Deduplication Metrics:")
     if dedup:
-        row["Deduplicated Rows"] = dedup.get("numDeletedRows")
+        # MERGE metrics since fix plan 2.6; logs written before it have DELETE metrics (numDeletedRows)
+        row["Deduplicated Rows"] = dedup.get("numTargetRowsDeleted", dedup.get("numDeletedRows"))
 
     # Post-sync SQL Metrics
     post_sync = extract_json_after(segment, "Post-sync SQL Metrics:")

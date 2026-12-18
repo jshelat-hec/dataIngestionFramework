@@ -201,7 +201,7 @@ flowchart TD
 
 ### `dedup_target_table` (2049)
 
-Whole table on every sync, also when no rows were loaded (item 2.5).
+Whole table on every sync, also when no rows were loaded (item 2.5). The older copies are removed with `MERGE ... WHEN MATCHED THEN DELETE` (item 2.6), which open-source Delta and Databricks both accept.
 
 ```mermaid
 flowchart TD
@@ -211,12 +211,12 @@ flowchart TD
     D2 --> D3{"found?"}
     D3 -- no --> SKW["warning, skip, return True"]
     D3 -- yes --> Q["build_dedup_queries (1997)"]
-    Q --> V["temp view: every row with per-key<br/>max(ts) and count(*)"]
+    Q --> V["temp view: one row per duplicate key<br/>max(ts), count(*) (2.6)"]
     V --> ST["stats: rows_to_delete, tied_keys<br/>(ties: warning, kept)"]
     ST --> R{"rows_to_delete > 0?"}
     R -- no --> NTD["log: Nothing to dedup"]
-    R -- yes --> DEL["DELETE rows older than the<br/>newest copy of their key"]
-    DEL --> MET["get_operation_metrics_on_target_table (1338)<br/>DELETE metrics, dedup_rows_deleted"]
+    R -- yes --> DEL["MERGE ... WHEN MATCHED THEN DELETE:<br/>rows older than the newest copy of their key"]
+    DEL --> MET["get_operation_metrics_on_target_table (1338)<br/>MERGE metrics: numTargetRowsDeleted"]
     MET --> DV["drop view, log dedup time"]
     NTD --> DV
     DV --> OK["return True"]

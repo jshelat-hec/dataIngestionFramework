@@ -84,16 +84,18 @@ checks["I3_every_key_kept"] = {k for k, _ in remaining} == {"A", "B", "C", "D"}
 checks["I3_dedup_counts"] = sync_rec.get("dedup_rows_deleted") == 4 and sync_rec.get("dedup_tied_keys") == 1
 checks["I3_tie_warning_logged"] = any(lvl == "WARNING" and "same newest" in msg for lvl, msg in handler.records)
 checks["I3_metrics_logged"] = any("Deduplication Metrics:" in msg for _, msg in handler.records)
-delete_ops = spark.sql(f"DESCRIBE HISTORY {dedup_table}").filter("operation = 'DELETE'").collect()
-checks["I3_one_delete_commit"] = len(delete_ops) == 1
+# 2.6: the older copies are removed by MERGE ... WHEN MATCHED THEN DELETE
+dedup_ops = spark.sql(f"DESCRIBE HISTORY {dedup_table}").filter("operation IN ('MERGE', 'DELETE')").collect()
+checks["I3_one_merge_commit"] = [h["operation"] for h in dedup_ops] == ["MERGE"]
+checks["I3_merge_deleted_4_rows"] = bool(dedup_ops) and dedup_ops[0]["operationMetrics"].get("numTargetRowsDeleted") == "4"
 
 # A second call finds nothing left (only the tie remains) and commits no DELETE
 sync_rec2 = {"records_inserted": 0}
 dif.dedup_target_table(spark, tbl("zz_dif_dedup_test"), column_map, lg, sync_rec2)
 remaining2 = sorted((r.K1, r.val) for r in spark.table(dedup_table).collect())
 checks["I3_second_call_no_change"] = remaining2 == expected and sync_rec2.get("dedup_rows_deleted") == 0
-checks["I3_second_call_no_delete_commit"] = \
-    len(spark.sql(f"DESCRIBE HISTORY {dedup_table}").filter("operation = 'DELETE'").collect()) == 1
+checks["I3_second_call_no_new_commit"] = \
+    len(spark.sql(f"DESCRIBE HISTORY {dedup_table}").filter("operation IN ('MERGE', 'DELETE')").collect()) == 1
 spark.sql(f"DROP TABLE IF EXISTS {dedup_table}")
 
 # COMMAND ----------
