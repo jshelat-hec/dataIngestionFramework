@@ -1,6 +1,6 @@
-# Data Ingestion Framework (DIF) - Version 4 Plan
+# Data Ingestion Framework (DIF) - Version 4 Fix Plan
 
-Status: DRAFT, created 2026-12-21. Requirements for the run log table agreed with the owner on 2026-12-21. Not started.
+Status: DRAFT, created 2026-12-21. Requirements for the run log table and the Dev environment agreed with the owner on 2026-12-21. Work items not started.
 
 Version 4 starts as a copy of `version3/` (code as of commit `34e5b82`, repository at `4ebbd3f`). Version 3 is not changed for this work (owner, 2026-12-21). Version 3's issues, fixes and tests are in `version3_project_summary.md` and `version3_fix_plan.md`.
 
@@ -89,14 +89,17 @@ The 24 `sync_rec` keys keep their names. "Record" says which record type fills a
 | `post_sync_sql_time_in_minutes` | DOUBLE | table | Today only in a log line |
 | `post_sync_sql_operation`, `post_sync_sql_rows` | STRING, BIGINT | table | Today only in the "Post-sync SQL Metrics" log line |
 
-## 5. Open questions
+## 5. Environment decisions
 
-1. **Dev config and target tables.** Version 3 and version 4 would share `bi_test.db_jobctl` (config, timestamps and target tables). Renaming `dif_logs_catalog_schema` and dropping `s3bucket_log_path` on `bi_test.db_jobctl.source_system` would break version 3, which selects the first and reads the second. Where should version 4 run in Dev?
-2. **Dev deployment folder and test layout** for version 4.
-3. **Change log location** for version 4 work: this file, with the session-continuity steering file updated to point to it?
+| ID | Question | Decision | Decided by / date |
+|---|---|---|---|
+| L12 | Where version 4 runs in Dev | Option B: the same schema as version 3, `bi_test.db_jobctl` (config, timestamps and target tables). Version 3 is no longer run in Dev once `source_system` is changed for version 4 (it selects `dif_logs_catalog_schema` and reads `s3bucket_log_path`). | Owner, 2026-12-21 |
+| L13 | Deployment and test layout | Dev folder `/Workspace/Users/jshelat@hilcorp.com/dif_version4`, deploy script and test notebooks under `tests/dev_v4/`, unit tests under `tests/unit_v4/`. The version 3 tests stay as they are. | Owner, 2026-12-21 |
+| L14 | Change log for version 4 work | This file (`version4/version4_fix_plan.md`, section 6). The session-continuity and scratch-files steering files name it. | Owner, 2026-12-21 |
 
 ## 6. Change log
 
 | Date | Item | Change | By |
 |---|---|---|---|
 | 2026-12-21 | — | Owner request: version 4 for the run log table; version 3 left alone. Created `version4/` as a byte-for-byte copy of the five files in `version3/` (checked by hash) and this plan with the requirements agreed on 2026-12-21. Partial edits to `docs/version3_fix_plan.md` from the interrupted previous turn (decision D10, batch 7, status line) were reverted; the diff is saved in `.scratch/v3_plan_aborted_edits.diff` (not tracked). | Kiro |
+| 2026-12-21 | — | Owner answers recorded as L12 (Dev: same schema `bi_test.db_jobctl`, version 3 no longer run in Dev once `source_system` changes), L13 (Dev folder `dif_version4`, `tests/dev_v4/`, `tests/unit_v4/`) and L14 (this file is the version 4 change log). Moved this plan from `docs/version4_plan.md` to `version4/version4_fix_plan.md` (owner). Updated `.kiro/steering/session-continuity.md` and `.kiro/steering/scratch-files.md` to name both change logs and the `dif_version4` folder. No code or Databricks change. | Kiro |
