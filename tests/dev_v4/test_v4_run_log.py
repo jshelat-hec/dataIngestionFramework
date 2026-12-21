@@ -99,8 +99,8 @@ for name, r in tables.items():
         f"B_{name}_clustering": r["clustering_after"] == expected_clustering,
         f"B_{name}_own_log_lines": bool(texts) and texts[0] == f"Sync started for table: {full}"
                                    and any(t == f"Sync completed for table: {full}" for t in texts)
-                                   and not any(f"Sync started for table: {cfg.target_catalog}.{cfg.target_schema}.{o}" in t
-                                               for o in other for t in texts),
+                                   and not any(t == f"Sync started for table: {cfg.target_catalog}.{cfg.target_schema}.{o}"
+                                               for o in other for t in texts),     # exact: tj30 is a prefix of tj30t
         f"B_{name}_real_caller": all(m["function"] != "log_message" for m in msgs)
                                  and any(m["function"] == "sync_table_data" for m in msgs),
         f"B_{name}_no_warnings": not r["warnings"],
