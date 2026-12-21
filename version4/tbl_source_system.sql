@@ -1,0 +1,25 @@
+CREATE TABLE bi_test.db_jobctl.source_system (
+  source_type STRING COLLATE UTF8_BINARY COMMENT 'Label identifying the type of source system e.g., sql, oracle, saphana, datasphere',
+  source_system STRING COLLATE UTF8_BINARY COMMENT 'Label identifying the data source e.g., enertia, s4p, freestone-procount',
+  target_catalog STRING COLLATE UTF8_BINARY,
+  target_schema STRING COLLATE UTF8_BINARY,
+  audit_columns STRING COLLATE UTF8_BINARY COMMENT 'Columns defined in json format that will be appended to the target_table e.g., This adds 2 columns to each databricks table which store the creation and recent modification timestamp values. [{"dml_action": "insert", "tgt_column": "zdtim_created_utc", "tgt_column_type": "timestamp", "tgt_column_nullability": "not null", "tgt_column_default": "current_timestamp()", "tgt_column_comment": "record created timestamp (UTC)"}, {"dml_action": "insert,update", "tgt_column": "zdtim_updated_utc", "tgt_column_type": "timestamp", "tgt_column_nullability": "not null", "tgt_column_default": "current_timestamp()", "tgt_column_comment": "record modified timestamp (UTC)"}]',
+  s3bucket_log_path STRING COLLATE UTF8_BINARY COMMENT 's3 bucket path where log files will be saved',
+  source_table_metadata_query STRING COLLATE UTF8_BINARY,
+  source_table_comment_query STRING COLLATE UTF8_BINARY,
+  source_table_column_comment_query STRING COLLATE UTF8_BINARY,
+  target_table_metadata_query STRING COLLATE UTF8_BINARY,
+  target_table_exists_query STRING COLLATE UTF8_BINARY,
+  target_table_pkey_exists_query STRING COLLATE UTF8_BINARY,
+  dif_timestamps_catalog_schema STRING COLLATE UTF8_BINARY,
+  dif_logs_catalog_schema STRING COLLATE UTF8_BINARY)
+USING delta
+TBLPROPERTIES (
+  'delta.checkpoint.writeStatsAsJson' = 'false',
+  'delta.checkpoint.writeStatsAsStruct' = 'true',
+  'delta.enableDeletionVectors' = 'true',
+  'delta.feature.appendOnly' = 'supported',
+  'delta.feature.deletionVectors' = 'supported',
+  'delta.feature.invariants' = 'supported',
+  'delta.minReaderVersion' = '3',
+  'delta.minWriterVersion' = '7')

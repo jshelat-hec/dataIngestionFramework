@@ -1,0 +1,31 @@
+CREATE TABLE bi_test.db_jobctl.saphana_source_table (
+  source_system STRING COLLATE UTF8_BINARY COMMENT 'name of the source system, joins to source_system.source_system',
+  source_schema STRING COLLATE UTF8_BINARY COMMENT 'name of the schema in the source system',
+  source_table STRING COLLATE UTF8_BINARY COMMENT 'name of the table in the source system',
+  target_table STRING COLLATE UTF8_BINARY COMMENT 'name of Databricks target table',
+  filter_expression STRING COLLATE UTF8_BINARY COMMENT 'filter expression to filter data from source object (horizontal filtering)',
+  partition_expression STRING COLLATE UTF8_BINARY COMMENT 'not supported in version 3: ignored with a warning; target tables are not partitioned. Use liquid_cluster_expression instead',
+  timestamp_expression STRING COLLATE UTF8_BINARY COMMENT 'Use case 1) filter source data using timestamp column(s) - aids with incremental refresh/data-sync 2) join to master/ancillary table when master/ancillary table contains timestamp value(s)',
+  timestamp_query STRING COLLATE UTF8_BINARY COMMENT 'Use case: 1) query to run against source object to retrieve timestamp value(s), if any - these values are updated in the "timestamps" table and used to filter source data during the next refresh/data-sync cycle',
+  batch_size INT COMMENT 'number of source records to fetch in a single read operation',
+  suspend_sync BOOLEAN COMMENT 'when "true" refresh/data-sync for target_table is suspended',
+  computed_column STRING COLLATE UTF8_BINARY COMMENT 'new column(s) to add to target_table in json format example 1: [{"tgt_column": "ZDB_LC_TIMESTAMP",  "tgt_column_type": "int", "tgt_column_nullability": "not null", "tgt_column_default": null, "src_column_alias": "ZDB_LC_TIMESTAMP", "src_column_expression": "cast(src.TIMESTAMP/1000000 as int)", "src_column_type": "decimal(15, 0)"}], example 2: [{"tgt_column": "RCLNT_RLDNR_RBUKRS",  "tgt_column_type": "string", "tgt_column_nullability": "not null", "tgt_column_default": null, "tgt_column_comment": "concatenation of columns used in liquid cluster" , "src_column_alias": "RCLNT_RLDNR_RBUKRS", "src_column_expression": "(src.RCLNT||src.RLDNR||src.RBUKRS)", "src_column_type": "string"}]',
+  liquid_cluster_expression STRING COLLATE UTF8_BINARY COMMENT 'columns in target_table that make up the liquid cluster',
+  post_creation_sql STRING COLLATE UTF8_BINARY COMMENT 'databricks sql statements to run after target_table is created',
+  timestamp_adjustment_minutes INT COMMENT 'Use case: 1) a non-zero value in minutes - subtract minutes from timestamp value(s) to ensure data is not missed during an incremental refresh/data-sync',
+  sync_order INT COMMENT 'integer value to define the order in which tables are refreshed/sync\'d. target_table(s) with Lower values are sync\'d first',
+  load_type STRING COLLATE UTF8_BINARY COMMENT 'Set to "wipeNload" to truncate and reload target_table on every sync; leave empty (NULL) to infer the load type (incremental when timestamp_expression or timestamp_query is set, otherwise wipeNload). Other values are ignored with a warning',
+  data_sync_category STRING COLLATE UTF8_BINARY COMMENT 'label to group data sync operations on target_tables',
+  data_sync_frequency STRING COLLATE UTF8_BINARY COMMENT 'label to identify the frequency of data sync operations - not enforced',
+  post_sync_sql STRING COLLATE UTF8_BINARY COMMENT 'one databricks sql statement to run after each successful sync of target_table (after de-duplication); its row count is reported when it changes target_table. A failure is logged and does not fail the sync',
+  exclude_deletions BOOLEAN COMMENT 'when "true" the table is excluded from source-deletion handling (version 2 draft deletion process); not read by version 3')
+USING delta
+TBLPROPERTIES (
+  'delta.checkpoint.writeStatsAsJson' = 'false',
+  'delta.checkpoint.writeStatsAsStruct' = 'true',
+  'delta.enableDeletionVectors' = 'true',
+  'delta.feature.appendOnly' = 'supported',
+  'delta.feature.deletionVectors' = 'supported',
+  'delta.feature.invariants' = 'supported',
+  'delta.minReaderVersion' = '3',
+  'delta.minWriterVersion' = '7')
