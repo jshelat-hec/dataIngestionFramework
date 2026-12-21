@@ -31,9 +31,11 @@ g_dif_spark.conf.set(key="spark.sql.execution.arrow.pyspark.enabled", value="tru
 status = sync_sap_data_to_raw(g_dif_spark, g_catalog_name, g_source_type, g_source_system, g_data_sync_category, g_data_sync_frequency)
 
 # Fail the notebook (and the job task) when any table failed or the run could not start.
-# All tables are still attempted; see the log file and the printed summary for details.
+# All tables are still attempted; the details are in the run output above and in the run log table
+# (source_system.dif_logs_table_name, version 4).
 if not status:
     raise RuntimeError(f"Data sync failed for SourceType: {g_source_type}, SourceSystem: {g_source_system}, "
                        f"Category: {g_data_sync_category}, Frequency: {g_data_sync_frequency}. "
-                       f"One or more tables failed, or the run could not start; see the log for details.")
+                       f"One or more tables failed, or the run could not start; see the run output and the run "
+                       f"log table for details.")
 print("Data sync completed: all tables synced.")

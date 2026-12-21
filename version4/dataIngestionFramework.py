@@ -1,11 +1,11 @@
 import inspect
-import logging, re, json, os, boto3
-from logging import Logger, FileHandler, Handler
+import logging, re, json, sys, uuid
+from logging import Logger, Handler
 import pandas as pd
 from typing import Optional, List, Tuple, Union
 from databricks.sdk.runtime import dbutils
 from delta.tables import DeltaTable
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pyspark.sql import Row, functions as func, DataFrame, SparkSession, Column
 
 def init_sync_rec(df_tbl2sync: Row) -> dict:
@@ -43,7 +43,24 @@ def init_sync_rec(df_tbl2sync: Row) -> dict:
             "dedup_rows_deleted": 0,
             "dedup_tied_keys": 0,           # keys whose newest copies share the same timestamp; kept, not deleted
             "cluster_keys_changed": False,  # set by sync_liquid_cluster; housekeeping runs OPTIMIZE FULL only then (fix plan 4.1)
-            "warnings": []                  # problems that do not fail the table, e.g. clustering not applied (fix plan 3.5)
+            "warnings": [],                 # problems that do not fail the table, e.g. clustering not applied (fix plan 3.5)
+            # version 4: values for the run log table that were only in log lines, or not recorded (plan L1, L4)
+            "sync_status": None,            # "completed" or "failed", set by sync_sap_data_to_raw
+            "failed_step": None,            # step name alone, e.g. "truncate target table"
+            "table_created": False,         # the target table was created in this sync
+            "table_start_utc": None,
+            "table_end_utc": None,
+            "table_time_in_minutes": None,
+            "batch_size": None,
+            "batches": 0,                   # LIMIT/OFFSET pages read
+            "dedup_time_in_minutes": None,
+            "clustering_after": None,       # "AUTO" or the key list after housekeeping
+            "optimize_full": None,
+            "optimize_time_in_minutes": None,
+            "vacuum_time_in_minutes": None,
+            "post_sync_sql_time_in_minutes": None,
+            "post_sync_sql_operation": None,
+            "post_sync_sql_rows": None,
         }
         return sync_rec
     except AttributeError as err_text:
@@ -53,30 +70,32 @@ def init_sync_rec(df_tbl2sync: Row) -> dict:
         return {}
 
 
-def log_message(lg: Optional[logging.Logger], level: str, message: str) -> None:
+def log_message(lg: Optional[logging.Logger], level: str, message: str, stacklevel: int = 2) -> None:
     """
     Write a message to the logger, or print it when no logger is available.
+    stacklevel=2 records the caller's function and line, not log_message's (plan L11).
     Args:
         lg (logging.Logger): logging handle, may be None
         level (str): logging level name, e.g. "info", "warning", "error"
         message (str): message text
+        stacklevel (int): frames to skip for the function and line in the log record
     """
     if lg:
-        getattr(lg, level)(message)
+        getattr(lg, level)(message, stacklevel=stacklevel)
     else:
         print(message)
 
 
 def add_sync_warning(sync_rec: Optional[dict], lg: Optional[logging.Logger], message: str) -> None:
     """
-    Log a warning and keep it in sync_rec["warnings"], so the Sync Summary and the parsed run summary show it.
+    Log a warning and keep it in sync_rec["warnings"], so the run log record shows it.
     For problems that do not fail the table (fix plan 3.5).
     Args:
         sync_rec (dict): sync record, may be None
         lg (logging.Logger): logging handle, may be None
         message (str): warning text
     """
-    log_message(lg, "warning", message)
+    log_message(lg, "warning", message, stacklevel=3)
     if sync_rec is not None:
         sync_rec.setdefault("warnings", []).append(message)
 
@@ -172,7 +191,7 @@ def exec_query(dif_spark: SparkSession, jdbc_option: dict, query_str: str, lg: l
 
 
 # Allowed run parameter (widget) values (fix plan 5.10). catalog_name and source_type become part of table names,
-# so they are limited to plain identifiers. source_system is also used in the secret scope and log file names.
+# so they are limited to plain identifiers. source_system is also used in the secret scope name.
 # Category and frequency are LIKE patterns, so % and _ are allowed; spaces and hyphens are allowed in labels.
 RUN_PARAMETER_PATTERNS = {
     "catalog_name": (r"[A-Za-z0-9_]+\.[A-Za-z0-9_]+", "catalog.schema, letters, digits and _ only"),
@@ -230,7 +249,7 @@ def source_system_init(dif_spark: SparkSession, dif_config_catalog_schema: str, 
     if parameter_error:
         print(f"Function: {function_name}: Invalid run parameter(s): {parameter_error}")
         return []
-    query_str = f"""select s.source_type, s.target_catalog, s.target_schema, s.audit_columns, s.s3bucket_log_path, s.source_table_metadata_query, s.source_table_comment_query, s.source_table_column_comment_query, s.target_table_metadata_query, s.target_table_exists_query, s.target_table_pkey_exists_query, s.dif_timestamps_catalog_schema, s.dif_logs_catalog_schema, t.* from {dif_config_catalog_schema}.{source_type}_source_table as t inner join {dif_config_catalog_schema}.source_system as s on t.source_system = s.source_system where s.source_type = :source_type and s.source_system = :source_system and  ifnull(t.data_sync_category, '%') like :data_sync_category and ifnull(t.data_sync_frequency, '%') like :data_sync_frequency and t.suspend_sync = false order by t.sync_order, t.target_table"""
+    query_str = f"""select s.source_type, s.target_catalog, s.target_schema, s.audit_columns, s.source_table_metadata_query, s.source_table_comment_query, s.source_table_column_comment_query, s.target_table_metadata_query, s.target_table_exists_query, s.target_table_pkey_exists_query, s.dif_timestamps_catalog_schema, s.dif_logs_table_name, t.* from {dif_config_catalog_schema}.{source_type}_source_table as t inner join {dif_config_catalog_schema}.source_system as s on t.source_system = s.source_system where s.source_type = :source_type and s.source_system = :source_system and  ifnull(t.data_sync_category, '%') like :data_sync_category and ifnull(t.data_sync_frequency, '%') like :data_sync_frequency and t.suspend_sync = false order by t.sync_order, t.target_table"""
     args = {"source_type": source_type, "source_system": source_system,
             "data_sync_category": data_sync_category, "data_sync_frequency": data_sync_frequency}
     try:
@@ -240,6 +259,56 @@ def source_system_init(dif_spark: SparkSession, dif_config_catalog_schema: str, 
         function_name = inspect.currentframe().f_code.co_name
         print(f"Function: {function_name} Query: {query_str} Error: {err_text}")
         return []
+
+
+# source_system.dif_logs_table_name: a three-part name catalog.schema.table of plain identifiers (plan L2).
+# It is used in INSERT and DELETE statements, so nothing else is allowed.
+LOG_TABLE_NAME_PATTERN = r"[A-Za-z0-9_]+\.[A-Za-z0-9_]+\.[A-Za-z0-9_]+"
+
+
+def validate_log_table_name(name: Optional[str]) -> str:
+    """
+    Check source_system.dif_logs_table_name (plan L2).
+    Args:
+        name (str): config value, e.g. bi_test.db_jobctl.dif_sync_log
+    Returns:
+        str: "" when valid, otherwise the problem
+    """
+    if not isinstance(name, str) or not re.fullmatch(LOG_TABLE_NAME_PATTERN, name.strip()):
+        return (f"dif_logs_table_name '{name}' is not valid: use catalog.schema.table, "
+                f"letters, digits and _ only")
+    return ""
+
+
+def get_dif_logs_table_name(dif_spark: SparkSession, dif_config_catalog_schema: str, source_type: str,
+                            source_system: str, lg: Optional[logging.Logger] = None) -> Optional[str]:
+    """
+    The run log table for a source system, read from source_system.dif_logs_table_name (plan L2, L8).
+    Read on its own, before the table config, so a run that finds no tables still gets a run record.
+    The run parameters must already be validated (validate_run_parameters).
+    Args:
+        dif_spark (SparkSession): Active Spark session
+        dif_config_catalog_schema (str): config catalog and schema, e.g. bi_test.db_jobctl
+        source_type (str): e.g. saphana
+        source_system (str): e.g. s4p
+        lg (logging.Logger): logging handle
+    Returns:
+        Optional[str]: the table name, or None when it is NULL, invalid or cannot be read (a warning is logged)
+    """
+    query_str = (f"select dif_logs_table_name from {dif_config_catalog_schema}.source_system "
+                 f"where source_type = :source_type and source_system = :source_system")
+    df = exec_query(dif_spark, {}, query_str, lg, args={"source_type": source_type, "source_system": source_system})
+    row = df.first() if df is not None else None
+    name = row[0] if row is not None else None
+    if not has_value(name):
+        log_message(lg, "warning", f"No dif_logs_table_name for SourceType {source_type}, SourceSystem {source_system} "
+                                   f"in {dif_config_catalog_schema}.source_system: this run is not logged to a table.")
+        return None
+    problem = validate_log_table_name(name)
+    if problem:
+        log_message(lg, "warning", f"{problem}. This run is not logged to a table.")
+        return None
+    return name.strip()
 
 
 # def create_timestamps_table(dif_spark: SparkSession, df_tbl2sync: Row, catalog_name: str, lg: logging.Logger) -> bool:
@@ -848,6 +917,7 @@ def check_and_create_target_table(dif_spark: SparkSession, jdbc_options: dict, d
             if not add_additional_columns(dif_spark, df_tbl2sync, column_type='audit columns', lg=lg):
                 return drop_new_table("adding the audit columns failed")
             setup_complete = True
+            sync_rec["table_created"] = True    # for the run log table (version 4)
 
             is_table_created = 'Yes'  # set table created
             # Create an empty timestamp record for target table
@@ -1533,16 +1603,20 @@ def operation_row_count(operation: str, metrics: dict) -> Optional[int]:
 #         return ""
 
 
-def run_post_sync_sql(dif_spark: SparkSession, df_tbl2sync: Row, lg: logging.Logger = None) -> bool:
+def run_post_sync_sql(dif_spark: SparkSession, df_tbl2sync: Row, lg: logging.Logger = None,
+                      sync_rec: Optional[dict] = None) -> bool:
     """
     Run SQL query (optional) after table synchronization completes
     Args:
         dif_spark (SparkSession): Active Spark session
         df_tbl2sync (Row): Row containing table synchronization metadata
         lg (logging.Logger): Logger for logging errors and information
+        sync_rec (dict): optional; receives post_sync_sql_time_in_minutes, post_sync_sql_operation and
+                         post_sync_sql_rows for the run log table (version 4)
     Returns:
         bool: True if successful, False otherwise.
     """
+    sync_rec = sync_rec if sync_rec is not None else {}
 
     ## run post sync sql if any
     target_table_name = f"{df_tbl2sync.target_catalog}.{df_tbl2sync.target_schema}.{df_tbl2sync.target_table}"
@@ -1554,14 +1628,17 @@ def run_post_sync_sql(dif_spark: SparkSession, df_tbl2sync: Row, lg: logging.Log
             start_datetime = datetime.now()
             if exec_query(dif_spark, {}, df_tbl2sync.post_sync_sql, lg) is None:
                 return False
+            sync_rec["post_sync_sql_time_in_minutes"] = round((datetime.now() - start_datetime).total_seconds() / 60, 2)
             log_message(lg, "info", f"Post-sync SQL for {target_table_name} completed: post_sync_sql_time_in_minutes "
-                                    f"{round((datetime.now() - start_datetime).total_seconds() / 60, 2)}")
+                                    f"{sync_rec['post_sync_sql_time_in_minutes']}")
             operation = get_latest_table_operation(dif_spark, target_table_name, POST_SYNC_SQL_OPERATIONS,
                                                    version_before, lg)
             if operation:
                 post_sync_sql_metrics = dict(operation["operationMetrics"] or {})
                 post_sync_sql_metrics["operation"] = operation["operation"]
                 post_sync_sql_metrics["rows"] = operation_row_count(operation["operation"], post_sync_sql_metrics)
+                sync_rec["post_sync_sql_operation"] = post_sync_sql_metrics["operation"]
+                sync_rec["post_sync_sql_rows"] = post_sync_sql_metrics["rows"]
                 post_sync_sql_metrics["target_object_name"] = target_table_name  ## to help parse the log
                 log_message(lg, "info", f"Post-sync SQL Metrics: {json.dumps(post_sync_sql_metrics, indent=4, sort_keys=True)}")
             else:
@@ -1650,6 +1727,7 @@ def sync_table_data(dif_spark: SparkSession, jdbc_options: dict, df_tbl2sync: Ro
                                        f"and is ignored; the load type is '{sync_rec['load_type']}'. "
                                        f"Set load_type to 'wipeNload' or leave it empty.")
         batch_size = get_batch_size(df_tbl2sync, lg)
+        sync_rec['batch_size'] = batch_size
 
         ## get record count from source table
         step = "count source rows"
@@ -1680,19 +1758,20 @@ def sync_table_data(dif_spark: SparkSession, jdbc_options: dict, df_tbl2sync: Ro
                          f'{limit_clause}'
 ##            print(f"LOAD TYPE: {sync_rec['load_type']}, READ QUERY: {read_query}")
 
-            read_start_time = datetime.now().isoformat()
+            read_start_time = datetime.now(timezone.utc).isoformat()      # UTC for the run log table (version 4)
             if sync_rec['sync_start_time'] is None:
                 sync_rec['sync_start_time'] = read_start_time
 
             ## read data from source table
             step = f"read source rows at offset {offset_value}"
             df_source = exec_query(dif_spark, jdbc_options, read_query, lg, raise_on_error=True)
+            sync_rec['batches'] += 1
 
             if read_count > 0:
                 step = f"write rows at offset {offset_value}"
                 df_source.write.format("delta").mode("append").option("mergeSchema", "true").saveAsTable(target_table_name)
 
-                write_end_time = datetime.now().isoformat()
+                write_end_time = datetime.now(timezone.utc).isoformat()
                 ## metrics of the batch just written: latest WRITE among recent history entries (fix plan 4.2)
                 step = f"read write metrics at offset {offset_value}"
                 operation_metrics = get_operation_metrics_on_target_table(dif_spark, target_table_name, "WRITE", lg)
@@ -1719,6 +1798,7 @@ def sync_table_data(dif_spark: SparkSession, jdbc_options: dict, df_tbl2sync: Ro
     except Exception as err_text:
         function_name = inspect.currentframe().f_code.co_name
         sync_rec['error'] = f"{function_name} ({step}): {err_text}"
+        sync_rec['failed_step'] = step
         log_message(lg, "error", f"Function: {function_name} Step: {step} Error: {err_text}")
         return False
 
@@ -1809,7 +1889,10 @@ def load_data_from_source_system(dif_spark: SparkSession, jdbc_options: dict, df
 
         step = "post-sync sql"
         if has_value(df_tbl2sync.post_sync_sql):
-            run_post_sync_sql(dif_spark, df_tbl2sync, lg)
+            # log-and-continue (D2); version 4 also keeps the failure as a warning in the run log record
+            if not run_post_sync_sql(dif_spark, df_tbl2sync, lg, sync_rec):
+                add_sync_warning(sync_rec, lg, f"post_sync_sql failed for {sync_rec.get('target_object_name')} "
+                                               f"(error logged above); the table still completes.")
 
         ## get record count from target table
         step = "count target rows"
@@ -1827,64 +1910,403 @@ def load_data_from_source_system(dif_spark: SparkSession, jdbc_options: dict, df
         log_message(lg, "error", f"Function: {function_name} Step: {step} Error: {err_text}")
         return False
     finally:
-        # Log the Sync Summary for every table, failed ones included, so the log parser can report them
-        if not success and not sync_rec.get("error"):
-            sync_rec["error"] = f"Failed at step: {step}"
-        sync_summary = "Sync Summary: " + json.dumps(sync_rec, indent=4, sort_keys=True, default=str)
+        # Every table, failed ones included, gets a failed step and a Sync Summary line; the record for the run
+        # log table is written later, after housekeeping, by sync_sap_data_to_raw (version 4, plan L4)
+        if not success:
+            if not sync_rec.get("error"):
+                sync_rec["error"] = f"Failed at step: {step}"
+            if not sync_rec.get("failed_step"):
+                sync_rec["failed_step"] = step
+        sync_summary = "Sync Summary: " + json.dumps(sync_rec, sort_keys=True, default=str)
         log_message(lg, "info" if success else "error", sync_summary)
         df_src.unpersist() if df_src else None
         df_tgt.unpersist() if df_tgt else None
         df_column_map.unpersist() if df_column_map else None
 
 
-def setup_logging(logtype: str, logfile_prefix: str, log_dir: str, fq_log_filename: str) -> Union[
-    tuple[None, None], tuple[Logger, Union[FileHandler, Handler]]]:
+# ---------------------------------------------------------------- run log table (version 4, plan L1-L11)
+
+LOG_MESSAGES_TYPE = "ARRAY<STRUCT<logged_at_utc: TIMESTAMP, level: STRING, function: STRING, line: INT, message: STRING>>"
+
+# Columns of the run log table, in table order: (name, Spark SQL type, nullable). tbl_dif_sync_log.sql has the
+# same columns (checked by a unit test). "run" records fill the run columns, "table" records the table columns.
+SYNC_LOG_COLUMNS = [
+    ("record_type", "STRING", False),
+    ("run_id", "STRING", False),
+    ("logged_at_utc", "TIMESTAMP", False),
+    ("source_type", "STRING", True),
+    ("source_system", "STRING", True),
+    ("data_sync_category", "STRING", True),
+    ("data_sync_frequency", "STRING", True),
+    ("dif_config_catalog_schema", "STRING", True),
+    ("job_id", "BIGINT", True),
+    ("job_run_id", "BIGINT", True),
+    ("task_run_id", "BIGINT", True),
+    ("run_by", "STRING", True),
+    ("error", "STRING", True),
+    ("warnings", "ARRAY<STRING>", True),
+    ("log_messages", LOG_MESSAGES_TYPE, True),
+    ("run_status", "STRING", True),
+    ("run_start_utc", "TIMESTAMP", True),
+    ("run_end_utc", "TIMESTAMP", True),
+    ("run_time_in_minutes", "DOUBLE", True),
+    ("tables_total", "INT", True),
+    ("tables_failed", "INT", True),
+    ("failed_tables", "ARRAY<STRING>", True),
+    ("sync_order", "INT", True),
+    ("table_data_sync_category", "STRING", True),
+    ("table_data_sync_frequency", "STRING", True),
+    ("source_schema", "STRING", True),
+    ("source_table", "STRING", True),
+    ("target_catalog", "STRING", True),
+    ("target_schema", "STRING", True),
+    ("target_table", "STRING", True),
+    ("source_object_name", "STRING", True),
+    ("target_object_name", "STRING", True),
+    ("sync_status", "STRING", True),
+    ("failed_step", "STRING", True),
+    ("table_created", "BOOLEAN", True),
+    ("table_start_utc", "TIMESTAMP", True),
+    ("table_end_utc", "TIMESTAMP", True),
+    ("table_time_in_minutes", "DOUBLE", True),
+    ("load_type", "STRING", True),
+    ("filter_expression", "STRING", True),
+    ("target_timestamp1", "STRING", True),
+    ("target_timestamp2", "STRING", True),
+    ("adjusted_target_timestamp1", "STRING", True),
+    ("adjusted_target_timestamp2", "STRING", True),
+    ("source_timestamp1", "STRING", True),
+    ("source_timestamp2", "STRING", True),
+    ("records_read", "BIGINT", True),
+    ("records_inserted", "BIGINT", True),
+    ("records_updated", "BIGINT", True),
+    ("records_deleted", "BIGINT", True),
+    ("src_table_record_count", "BIGINT", True),
+    ("tgt_table_record_count", "BIGINT", True),
+    ("sync_start_time", "TIMESTAMP", True),
+    ("sync_end_time", "TIMESTAMP", True),
+    ("sync_time_in_minutes", "DOUBLE", True),
+    ("batch_size", "BIGINT", True),
+    ("batches", "INT", True),
+    ("timestamp_adjustment_minutes", "INT", True),
+    ("dedup_rows_deleted", "BIGINT", True),
+    ("dedup_tied_keys", "BIGINT", True),
+    ("dedup_time_in_minutes", "DOUBLE", True),
+    ("liquid_cluster_expression", "STRING", True),
+    ("cluster_keys_changed", "BOOLEAN", True),
+    ("clustering_after", "STRING", True),
+    ("optimize_full", "BOOLEAN", True),
+    ("optimize_time_in_minutes", "DOUBLE", True),
+    ("vacuum_time_in_minutes", "DOUBLE", True),
+    ("post_sync_sql_time_in_minutes", "DOUBLE", True),
+    ("post_sync_sql_operation", "STRING", True),
+    ("post_sync_sql_rows", "BIGINT", True),
+]
+
+# Records older than this are deleted at the end of each run, for the run's own parameters only (plan L10)
+LOG_RETENTION_DAYS = 365
+
+
+def sync_log_schema():
     """
-    Set up logging for a Databricks pipeline.
+    Spark schema of the run log table, built from SYNC_LOG_COLUMNS.
+    Returns:
+        StructType: the schema
+    """
+    from pyspark.sql import types as T
+    simple = {"STRING": T.StringType(), "BIGINT": T.LongType(), "INT": T.IntegerType(), "DOUBLE": T.DoubleType(),
+              "BOOLEAN": T.BooleanType(), "TIMESTAMP": T.TimestampType()}
+    message = T.StructType([T.StructField("logged_at_utc", T.TimestampType()), T.StructField("level", T.StringType()),
+                            T.StructField("function", T.StringType()), T.StructField("line", T.IntegerType()),
+                            T.StructField("message", T.StringType())])
+
+    def data_type(sql_type):
+        if sql_type == "ARRAY<STRING>":
+            return T.ArrayType(T.StringType())
+        if sql_type == LOG_MESSAGES_TYPE:
+            return T.ArrayType(message)
+        return simple[sql_type]
+    return T.StructType([T.StructField(name, data_type(sql_type), nullable) for name, sql_type, nullable in SYNC_LOG_COLUMNS])
+
+
+def to_utc_datetime(value) -> Optional[datetime]:
+    """
+    A timestamp value as a timezone-aware UTC datetime, so Spark stores the right instant whatever the session
+    time zone is. Naive datetimes and ISO strings without an offset are taken as UTC.
+    Args:
+        value: datetime, ISO 8601 string or None
+    Returns:
+        Optional[datetime]: aware UTC datetime, or None
+    """
+    if value is None or value == "":
+        return None
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value)
+    if not isinstance(value, datetime):
+        raise TypeError(f"not a timestamp: {value!r}")
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+def coerce_log_value(value, sql_type: str):
+    """
+    Convert a record value to the Python type Spark expects for the column (createDataFrame checks types:
+    for example a DOUBLE column rejects the int 0).
+    Args:
+        value: value from sync_rec or the run record
+        sql_type (str): column type from SYNC_LOG_COLUMNS
+    Returns:
+        the converted value, or None
+    """
+    if value is None:
+        return None
+    if sql_type == "STRING":
+        return str(value)
+    if sql_type in ("BIGINT", "INT"):
+        return int(value)
+    if sql_type == "DOUBLE":
+        return float(value)
+    if sql_type == "BOOLEAN":
+        return bool(value)
+    if sql_type == "TIMESTAMP":
+        return to_utc_datetime(value)
+    if sql_type == "ARRAY<STRING>":
+        return [str(v) for v in value]
+    if sql_type == LOG_MESSAGES_TYPE:
+        return [(to_utc_datetime(m.get("logged_at_utc")), m.get("level"), m.get("function"),
+                 int(m["line"]) if m.get("line") is not None else None, m.get("message")) for m in value]
+    raise ValueError(f"unknown log column type {sql_type}")
+
+
+def build_log_row(record: dict) -> tuple:
+    """
+    One run log table row, in column order, from a record dict (keys are column names; missing keys are NULL).
+    Args:
+        record (dict): run or table record
+    Returns:
+        tuple: values in SYNC_LOG_COLUMNS order
+    """
+    return tuple(coerce_log_value(record.get(name), sql_type) for name, sql_type, _ in SYNC_LOG_COLUMNS)
+
+
+class LogMessageBuffer(Handler):
+    """
+    Logging handler that keeps the log lines in memory, for the log_messages column of the run log table
+    (plan L8). take() returns the lines collected since the last call and starts a new list.
+    """
+    def __init__(self):
+        super().__init__()
+        self.messages = []
+
+    def emit(self, record):
+        try:
+            self.messages.append({"logged_at_utc": datetime.fromtimestamp(record.created, tz=timezone.utc),
+                                  "level": record.levelname, "function": record.funcName, "line": record.lineno,
+                                  "message": record.getMessage()})
+        except Exception:
+            self.handleError(record)
+
+    def take(self) -> list:
+        messages, self.messages = self.messages, []
+        return messages
+
+
+def setup_logging(logtype: str, logger_name: str) -> Union[tuple[None, None], tuple[Logger, LogMessageBuffer]]:
+    """
+    Set up logging for a run: every line goes to the job/notebook output (stdout) and to an in-memory buffer
+    for the run log table (plan L8). No log file is written.
     Args:
         logtype (str): Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL)
-        logfile_prefix (str): Prefix for the log file name
-        log_dir (str): directory of log file
-        fq_log_filename (str): fully qualified log file name
+        logger_name (str): name of the logger; unique per run
     Returns:
-        tuple: Logger instance and FileHandler
+        tuple: Logger instance and its LogMessageBuffer, or (None, None) on error
     """
     try:
-        # Validate log level
         valid_logtypes = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
         if logtype not in valid_logtypes:
             raise ValueError(f"Invalid logtype: {logtype}. Valid options: {valid_logtypes}.")
-
-        if os.path.exists(fq_log_filename):
-            os.remove(fq_log_filename)
-
-        # Ensure log directory exists
-        os.makedirs(log_dir, exist_ok=True)
-
-        # Set up logger
-        logger_name = f"{logfile_prefix}"
         logger = logging.getLogger(logger_name)
-
-        # Prevent duplicate handlers
-        if not logger.handlers:
-            logger.setLevel(getattr(logging, logtype))
-            logger.propagate = False
-
-            # Create file handler
-            file_handler = logging.FileHandler(fq_log_filename, mode='a')
-            formatter = logging.Formatter(
-                'Datetime: %(asctime)s | Level: %(levelname)s | Function: %(funcName)s | Line#: %(lineno)d | Message: %(message)s'
-            )
-            file_handler.setFormatter(formatter)
-            logger.addHandler(file_handler)
-        else:
-            file_handler = logger.handlers[0]  # Retrieve existing handler
-            print(f"Logger {logger_name} already has a handler. File handler {file_handler}, Logging to {fq_log_filename}.")
-        return logger, file_handler
+        for old in list(logger.handlers):           # a re-used name must not keep handlers of an earlier run
+            logger.removeHandler(old)
+        logger.setLevel(getattr(logging, logtype))
+        logger.propagate = False
+        stream = logging.StreamHandler(sys.stdout)
+        stream.setFormatter(logging.Formatter(
+            'Datetime: %(asctime)s | Level: %(levelname)s | Function: %(funcName)s | Line#: %(lineno)d | Message: %(message)s'))
+        buffer = LogMessageBuffer()
+        logger.addHandler(stream)
+        logger.addHandler(buffer)
+        return logger, buffer
     except Exception as err_text:
         function_name = inspect.currentframe().f_code.co_name
         print(f"Function: {function_name} Error: {err_text}")
         return None, None
+
+
+def close_logging(lg: Optional[Logger]) -> None:
+    """
+    Remove and close the run's handlers.
+    Args:
+        lg (logging.Logger): logger from setup_logging, may be None
+    """
+    if lg is None:
+        return
+    for handler in list(lg.handlers):
+        lg.removeHandler(handler)
+        try:
+            handler.flush()
+            handler.close()
+        except Exception:
+            pass
+
+
+def get_run_context(dif_spark: SparkSession) -> dict:
+    """
+    Job ids and the user running the sync, for the run log table. Each value is None when it cannot be read
+    (for example job ids in an interactive notebook run).
+    Args:
+        dif_spark (SparkSession): Active Spark session
+    Returns:
+        dict: job_id, job_run_id, task_run_id, run_by
+    """
+    context = {"job_id": None, "job_run_id": None, "task_run_id": None, "run_by": None}
+    try:
+        tags = json.loads(dbutils.notebook.entry_point.getDbutils().notebook().getContext().toJson()).get("tags", {})
+        for key, tag in (("job_id", "jobId"), ("job_run_id", "multitaskParentRunId"), ("task_run_id", "runId")):
+            value = tags.get(tag)
+            context[key] = int(value) if value not in (None, "") and str(value).isdigit() else None
+    except Exception:
+        pass
+    try:
+        context["run_by"] = dif_spark.sql("select current_user()").first()[0]
+    except Exception:
+        pass
+    return context
+
+
+def build_table_record(df_tbl2sync: Row, sync_rec: dict, run_info: dict, messages: list) -> dict:
+    """
+    The run log record of one table (record_type "table").
+    Args:
+        df_tbl2sync (Row): config row of the table
+        sync_rec (dict): the table's sync record
+        run_info (dict): run_id, run parameters and get_run_context values
+        messages (list): the table's log lines (LogMessageBuffer.take())
+    Returns:
+        dict: record keyed by column name
+    """
+    record = {name: sync_rec.get(name) for name, _, _ in SYNC_LOG_COLUMNS if name in sync_rec}
+    record.update(run_info)
+    record.update({
+        "record_type": "table",
+        "logged_at_utc": datetime.now(timezone.utc),
+        "log_messages": messages,
+        "sync_order": getattr(df_tbl2sync, "sync_order", None),
+        "table_data_sync_category": getattr(df_tbl2sync, "data_sync_category", None),
+        "table_data_sync_frequency": getattr(df_tbl2sync, "data_sync_frequency", None),
+        "source_schema": getattr(df_tbl2sync, "source_schema", None),
+        "source_table": getattr(df_tbl2sync, "source_table", None),
+        "target_catalog": getattr(df_tbl2sync, "target_catalog", None),
+        "target_schema": getattr(df_tbl2sync, "target_schema", None),
+        "target_table": getattr(df_tbl2sync, "target_table", None),
+        "timestamp_adjustment_minutes": getattr(df_tbl2sync, "timestamp_adjustment_minutes", None),
+        "liquid_cluster_expression": getattr(df_tbl2sync, "liquid_cluster_expression", None),
+    })
+    return record
+
+
+def build_run_record(run_info: dict, run_status: str, run_start: datetime, run_end: datetime, tables_total: int,
+                     failed_tables: List[str], error: Optional[str], warnings: List[str], messages: list) -> dict:
+    """
+    The run log record of a run (record_type "run").
+    Args:
+        run_info (dict): run_id, run parameters and get_run_context values
+        run_status (str): "completed" or "failed"
+        run_start (datetime), run_end (datetime): UTC
+        tables_total (int): config rows selected for the run
+        failed_tables (List[str]): target tables that failed
+        error (str): why the run failed or stopped, None when it completed
+        warnings (List[str]): run-level warnings
+        messages (list): run-level log lines
+    Returns:
+        dict: record keyed by column name
+    """
+    record = dict(run_info)
+    record.update({
+        "record_type": "run", "logged_at_utc": datetime.now(timezone.utc), "run_status": run_status,
+        "run_start_utc": run_start, "run_end_utc": run_end,
+        "run_time_in_minutes": round((run_end - run_start).total_seconds() / 60, 2),
+        "tables_total": tables_total, "tables_failed": len(failed_tables), "failed_tables": list(failed_tables),
+        "error": error, "warnings": list(warnings), "log_messages": messages,
+    })
+    return record
+
+
+def write_log_records(dif_spark: SparkSession, log_table: Optional[str], records: List[dict],
+                      lg: Optional[logging.Logger] = None) -> bool:
+    """
+    Append records to the run log table in one commit (plan L1). A failure is a warning and does not fail the
+    table or the run (plan L7).
+    Args:
+        dif_spark (SparkSession): Active Spark session
+        log_table (str): run log table name, or None when table logging is off
+        records (List[dict]): run or table records
+        lg (logging.Logger): logging handle
+    Returns:
+        bool: True when written (or nothing to write), False otherwise
+    """
+    if not log_table or not records:
+        return True
+    try:
+        df = dif_spark.createDataFrame([build_log_row(r) for r in records], sync_log_schema())
+        df.write.format("delta").mode("append").saveAsTable(log_table)
+        return True
+    except Exception as err_text:
+        log_message(lg, "warning", f"Could not write {len(records)} record(s) to the run log table {log_table}: {err_text}")
+        return False
+
+
+def delete_old_log_records(dif_spark: SparkSession, log_table: Optional[str], run_info: dict,
+                           lg: Optional[logging.Logger] = None) -> bool:
+    """
+    Delete run log records older than LOG_RETENTION_DAYS for this run's parameters only: same source_type,
+    source_system, data_sync_category and data_sync_frequency (plan L10). A failure is a warning.
+    Args:
+        dif_spark (SparkSession): Active Spark session
+        log_table (str): run log table name, or None when table logging is off
+        run_info (dict): holds the run parameters
+        lg (logging.Logger): logging handle
+    Returns:
+        bool: True when done (or table logging is off), False otherwise
+    """
+    if not log_table:
+        return True
+    query_str = (f"DELETE FROM {log_table} WHERE source_type = :source_type AND source_system = :source_system "
+                 f"AND data_sync_category = :data_sync_category AND data_sync_frequency = :data_sync_frequency "
+                 f"AND logged_at_utc < current_timestamp() - INTERVAL {LOG_RETENTION_DAYS} DAYS")
+    args = {k: run_info.get(k) for k in ("source_type", "source_system", "data_sync_category", "data_sync_frequency")}
+    try:
+        dif_spark.sql(query_str, args=args)
+        return True
+    except Exception as err_text:
+        log_message(lg, "warning", f"Could not delete old records from the run log table {log_table}: {err_text}")
+        return False
+
+
+def print_run_summary(records: List[dict]) -> None:
+    """
+    Print the table records of a run as a short table in the job/notebook output (replaces the parsed log CSV).
+    Args:
+        records (List[dict]): table records of the run
+    """
+    columns = ["target_object_name", "sync_status", "load_type", "records_inserted", "dedup_rows_deleted",
+               "tgt_table_record_count", "table_time_in_minutes", "error", "warnings"]
+    if not records:
+        print("Run summary: no tables were synced.")
+        return
+    df = pd.DataFrame([{c: r.get(c) for c in columns} for r in records], columns=columns)
+    df["warnings"] = df["warnings"].apply(lambda w: " | ".join(w) if w else None)
+    print("Run summary:")
+    print(df.to_string(index=False))
 
 
 def validate_source_system_table_data(json_str: str, lg: logging.Logger = None):
@@ -1992,8 +2414,10 @@ def vacuum_and_optimize(dif_spark, df_tbl2sync: Row, lg: logging.Logger = None, 
         except Exception as err_text:
             log_message(lg, "warning", f"Function: {function_name} Query: {query} Warning: {label} failed: {err_text}")
             return False
-        log_message(lg, "info", f"{label} for {target_table_name} completed: {metric} "
-                                f"{round((datetime.now() - start).total_seconds() / 60, 2)}")
+        minutes = round((datetime.now() - start).total_seconds() / 60, 2)
+        if sync_rec is not None:
+            sync_rec[metric] = minutes      # for the run log table (version 4)
+        log_message(lg, "info", f"{label} for {target_table_name} completed: {metric} {minutes}")
         return True
 
     query_str = df_tbl2sync.target_table_exists_query.format(target_catalog=df_tbl2sync.target_catalog,
@@ -2003,6 +2427,8 @@ def vacuum_and_optimize(dif_spark, df_tbl2sync: Row, lg: logging.Logger = None, 
         return True
 
     full = " FULL" if keys_changed else ""
+    if sync_rec is not None:
+        sync_rec["optimize_full"] = keys_changed
     if keys_changed:
         log_message(lg, "info", f"Cluster keys of {target_table_name} changed in this sync: running OPTIMIZE FULL")
     all_ok &= run_step("OPTIMIZE", f"OPTIMIZE {target_table_name}{full}", "optimize_time_in_minutes")
@@ -2176,8 +2602,9 @@ def dedup_target_table(dif_spark: SparkSession, df_tbl2sync: Row, df_column_map,
         # Step 4: drop the view
         query_str = f"DROP VIEW IF EXISTS {dup_view_name}"
         exec_query(dif_spark, {}, query_str, lg)
+        sync_rec["dedup_time_in_minutes"] = round((datetime.now() - start_datetime).total_seconds() / 60, 2)
         log_message(lg, "info", f"Deduplication for {target_table_name} completed: dedup_time_in_minutes "
-                                f"{round((datetime.now() - start_datetime).total_seconds() / 60, 2)}")
+                                f"{sync_rec['dedup_time_in_minutes']}")
         return True
     except Exception as err_text:
         function_name = inspect.currentframe().f_code.co_name
@@ -2185,240 +2612,30 @@ def dedup_target_table(dif_spark: SparkSession, df_tbl2sync: Row, df_column_map,
         return False
 
 
-def extract_sync_log_segments(log_path: str, log_regex_pattern: dict) -> list[str]:
+def describe_clustering(dif_spark: SparkSession, table_name: str, lg: Optional[logging.Logger] = None) -> Optional[str]:
     """
-    Extracts log messages between "Sync started for table" and "Sync completed for table"
+    The table's liquid clustering as text for the run log table: "AUTO", the key list, or "NONE".
     Args:
-        log_path (str): logfile path and name
-        log_regex_pattern (dict): A dictionary of pre-defined regex patterns used in the log file
+        dif_spark (SparkSession): Active Spark session
+        table_name (str): fully qualified table name
+        lg (logging.Logger): logging handle
     Returns:
-        list: A list of strings that match log_regex_pattern
+        Optional[str]: "AUTO", e.g. "GJAHR, RBUKRS", "NONE", or None when it cannot be read
     """
-    segments = []
-    current = []
-    in_block = False
-
-    with open(log_path, "r", encoding="utf-8") as f:
-        for line in f:
-            if log_regex_pattern.get('sync_start') in line:
-                if in_block:
-                    # previous table never logged "Sync completed" (it failed): keep its segment and continue
-                    segments.append("".join(current))
-                in_block = True
-                current = [line]
-            elif log_regex_pattern.get('sync_end') in line and in_block:
-                current.append(line)
-                segments.append("".join(current))
-                in_block = False
-                current = []
-            elif in_block:
-                current.append(line)
-
-    # last table never logged "Sync completed" (it failed)
-    if in_block and current:
-        segments.append("".join(current))
-
-    return segments
-
-
-def extract_json_after(segment: str, label: str) -> Optional[dict]:
-    """
-    Decode the JSON object that follows the first occurrence of label in segment.
-    Uses a JSON decoder rather than a regex, so braces inside string values (for example in error text) are handled.
-    Args:
-        segment (str): log segment
-        label (str): text that precedes the JSON object, e.g. "Sync Summary:"
-    Returns:
-        Optional[dict]: decoded object, or None if the label is missing or the JSON is invalid
-    """
-    pos = segment.find(label)
-    if pos < 0:
+    current = get_table_clustering(dif_spark, table_name, lg)
+    if current is None:
         return None
-    start = segment.find("{", pos + len(label))
-    if start < 0:
-        return None
-    try:
-        obj, _ = json.JSONDecoder().raw_decode(segment, start)
-        return obj if isinstance(obj, dict) else None
-    except json.JSONDecodeError:
-        return None
-
-
-def parse_sync_log_segment(segment: str, log_regex_pattern: dict) -> dict:
-    """
-    Parses the extracted log segment for pre-defined patterns and assembles a dictionary of pre-defined strings containing metrics
-    Args:
-        segment (str): segment from the log file pertaining to a table
-        log_regex_pattern (dict): A dictionary of pre-defined regex patterns used in the log file
-    Returns:
-        dict: A dictionary of strings containing pre-defined metrics
-    """
-    row = {}
-    # Table name
-    table_match = re.search(rf"{re.escape(log_regex_pattern.get('sync_start'))} ([\w\.]+)", segment)
-    table = table_match.group(1) if table_match else None
-    row["Target Table"] = table
-    row["Sync Status"] = "completed" if log_regex_pattern.get('sync_end') in segment else "failed"
-
-    # Sync Summary
-    sync = extract_json_after(segment, "Sync Summary:")
-    if sync:
-        row.update({
-            "Target Table": sync.get("target_object_name") or table,
-            "Target Timestamp1": sync.get("target_timestamp1"),
-            "Target Timestamp2": sync.get("target_timestamp2"),
-            "Target Adjusted Timestamp1": sync.get("adjusted_target_timestamp1"),
-            "Target Adjusted Timestamp2": sync.get("adjusted_target_timestamp2"),
-            "Error": sync.get("error"),
-            # problems that did not fail the table (fix plan 3.5); logs written before it have no "warnings"
-            "Warnings": " | ".join(str(w) for w in (sync.get("warnings") or [])) or None,
-            "Filter Expression": sync.get("filter_expression"),
-            "Load Type": sync.get("load_type"),
-            "Records Deleted": sync.get("records_deleted"),
-            "Records Inserted": sync.get("records_inserted"),
-            "Records Read": sync.get("records_read"),
-            "Records Updated": sync.get("records_updated"),
-            "Source Table": sync.get("source_object_name"),
-            "Source Timestamp1": sync.get("source_timestamp1"),
-            "Source Timestamp2": sync.get("source_timestamp2"),
-            "Sync Time (min)": sync.get("sync_time_in_minutes"),
-            "Source Table Record Count": sync.get("src_table_record_count"),
-            "Target Table Record Count": sync.get("tgt_table_record_count"),
-        })
-
-    # Times
-    opt_re = log_regex_pattern.get('optimize_time_re')
-    if opt_re:
-        opt = opt_re.search(segment)
-        if opt:
-            try:
-                row["Optimize Time (min)"] = float(opt.group(2))
-            except (ValueError, IndexError):
-                row["Optimize Time (min)"] = None
-        else:
-            row["Optimize Time (min)"] = None
-
-    vac_re = log_regex_pattern.get('vacuum_time_re')
-    if vac_re:
-        vac = vac_re.search(segment)
-        if vac:
-            try:
-                row["Vacuum Time (min)"] = float(vac.group(2))
-            except (ValueError, IndexError):
-                row["Vacuum Time (min)"] = None
-        else:
-            row["Vacuum Time (min)"] = None
-
-    dedup_re = log_regex_pattern.get('dedup_time_re')
-    if dedup_re:
-        dedup = dedup_re.search(segment)
-        if dedup:
-            try:
-                row["Dedup Time (min)"] = float(dedup.group(2))
-            except (ValueError, IndexError):
-                row["Dedup Time (min)"] = None
-        else:
-                row["Dedup Time (min)"] = None
-
-    post_sync_sql_re = log_regex_pattern.get('post_sync_sql_time_re')
-    if post_sync_sql_re:
-        post_sync_sql = post_sync_sql_re.search(segment)
-        if post_sync_sql:
-            try:
-                row["Post-sync SQL Time (min)"] = float(post_sync_sql.group(2))
-            except (ValueError, IndexError):
-                row["Post-sync SQL Time (min)"] = None
-        else:
-            row["Post-sync SQL Time (min)"] = None
-
-    # Deduplication Metrics
-    dedup = extract_json_after(segment, "Deduplication Metrics:")
-    if dedup:
-        # MERGE metrics since fix plan 2.6; logs written before it have DELETE metrics (numDeletedRows)
-        row["Deduplicated Rows"] = dedup.get("numTargetRowsDeleted", dedup.get("numDeletedRows"))
-
-    # Post-sync SQL Metrics
-    post_sync = extract_json_after(segment, "Post-sync SQL Metrics:")
-    if post_sync:
-        # "rows" matches the operation (fix plan 5.6); older logs only have numDeletedRows
-        row["Post-sync SQL Operation"] = post_sync.get("operation")
-        row["Post-sync SQL Rows"] = post_sync.get("rows", post_sync.get("numDeletedRows"))
-
-    return row
-
-
-def format_sync_log_metrics_df(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Formats integer and float columns in the dataframe
-    Args:
-        df (pd.Dataframe): A pandas dataframe
-    Returns:
-        df: A pandas dataframe
-    """
-    number_cols = [
-        "Records Read", "Records Inserted", "Records Updated",
-        "Records Deleted", "Deduplicated Rows", "Source Table Record Count", "Target Table Record Count",
-        "Post-sync SQL Rows"
-    ]
-    time_cols = [
-        "Sync Time (min)", "Dedup Time (min)",
-        "Optimize Time (min)", "Vacuum Time (min)", "Post-sync SQL Time (min)"    # post-sync: fix plan 5.8
-    ]
-
-    for col in number_cols:
-        if col in df.columns:
-            df[col] = df[col].apply(lambda x: f"{int(x):,}" if pd.notnull(x) else "")
-
-    for col in time_cols:
-        if col in df.columns:
-            df[col] = df[col].apply(lambda x: f"{x:.2f}" if pd.notnull(x) else "")
-
-    return df
-
-
-def parse_sync_log(log_path: str, format_output: bool = True) -> pd.DataFrame:
-    """
-    Primary function that reads the log file, parses it and extracts a pre-defined set of metrics into a pandas dataframe
-    Args:
-        log_path (str): Full path and name of log file
-        format_output (bool, optional): If true, formats the output
-    Returns:
-        df: A pandas dataframe
-    """
-    # logfile regex patterns
-    log_regex_pattern = {
-    "sync_start": "Sync started for table:",
-    "sync_end": "Sync completed for table:",
-    "dedup_time_re": re.compile(r"Deduplication for ([\w\.]+) completed: dedup_time_in_minutes (\d+\.\d+)"),
-    "optimize_time_re": re.compile(r"OPTIMIZE for ([\w\.]+) completed: optimize_time_in_minutes (\d+\.\d+)"),
-    "vacuum_time_re": re.compile(r"VACUUM for ([\w\.]+) completed: vacuum_time_in_minutes (\d+\.\d+)"),
-    "post_sync_sql_time_re": re.compile(r"Post-sync SQL for ([\w\.]+) completed: post_sync_sql_time_in_minutes (\d+\.\d+)")
-}
-    log_segments = extract_sync_log_segments(log_path, log_regex_pattern)
-    parsed_rows = [parse_sync_log_segment(log_seg, log_regex_pattern) for log_seg in log_segments]
-    df = pd.DataFrame(parsed_rows)
-    return format_sync_log_metrics_df(df) if format_output else df
-
-
-def upload_logfile_to_s3(logfilename: str, s3bucket: str, s3filepath_name: str):
-    """
-    Upload the log file to an S3 bucket.
-    Args:
-        logfilename (str): Full path and name of log file to upload
-        s3bucket (str): S3 bucket name
-        s3filepath_name (str): name of file in S3 bucket
-    """
-    try:
-        s3_client = boto3.client("s3")
-        s3_client.upload_file(logfilename, s3bucket, s3filepath_name)
-        print(f"Log file uploaded to S3: s3://{s3bucket}/{s3filepath_name}")
-    except Exception as err_text:
-        print(f"Error uploading log to S3: {err_text}")
+    auto, columns = current
+    return "AUTO" if auto else (", ".join(columns) if columns else "NONE")
 
 
 def sync_sap_data_to_raw(dif_spark, catalog_name, source_type, source_system, data_sync_category, data_sync_frequency):
     """
     Synchronizes SAP data to raw storage.
+    Logging (version 4, plan L1-L11): every log line goes to the job/notebook output and into the run log table
+    named in source_system.dif_logs_table_name: one "table" record per processed config row, written after its
+    housekeeping, and one "run" record at the end, also when the run stops before any table. Records older than
+    LOG_RETENTION_DAYS are then deleted for this run's parameters. No log file is written.
     Args:
         dif_spark (SparkSession): Active Spark session
         catalog_name (str): Catalog name
@@ -2430,28 +2647,39 @@ def sync_sap_data_to_raw(dif_spark, catalog_name, source_type, source_system, da
         bool: True if every table synced, False if any table failed or the run could not start.
               A failed table does not stop the remaining tables.
     """
-    # Prepare scope and logging
-    lg = None
-    failed_tables = []
-    file_handler = None  # Initialize here to handle exceptions in setup_logging
-    s3bucket_log_path = None
-    mount_point = "/tmp"
+    run_start = datetime.now(timezone.utc)
+    run_info = {"run_id": str(uuid.uuid4()), "source_type": source_type, "source_system": source_system,
+                "data_sync_category": data_sync_category, "data_sync_frequency": data_sync_frequency,
+                "dif_config_catalog_schema": catalog_name,
+                "job_id": None, "job_run_id": None, "task_run_id": None, "run_by": None}
+    lg, buffer = setup_logging('INFO', f"dif.{run_info['run_id']}")
+    function_name = inspect.currentframe().f_code.co_name
     scope_name = f"{source_type}-{source_system}"
-    log_dir = f"/dbfs{mount_point}/{source_type}_{source_system}"
-    logfile_prefix = f"{source_system}_to_databricks_{data_sync_category}_{data_sync_frequency}"
-    file_date = datetime.now().strftime("%Y%m%d_%H%M")
-    log_filename = f"{logfile_prefix}_{file_date}.log"
-    fq_log_filename = f"{log_dir}/{log_filename}"
-    s3logfilename = f"{source_type}_{source_system}/{log_filename}"
+    log_table = None
+    failed_tables, table_records, run_messages, run_warnings = [], [], [], []
+    tables_total = 0
+    run_error = None
+    status = False
+
+    def take_run_lines():
+        if buffer is not None:
+            run_messages.extend(buffer.take())
 
     try:
-        # Check the run parameters before they are used in the secret scope, SQL or file names (fix plan 5.10)
+        # Check the run parameters before they are used in the secret scope or SQL (fix plan 5.10). With invalid
+        # parameters the config cannot be read, so the run is only reported in the job output.
         parameter_error = validate_run_parameters(catalog_name, source_type, source_system, data_sync_category,
                                                   data_sync_frequency)
         if parameter_error:
-            function_name = inspect.currentframe().f_code.co_name
-            print(f"{function_name}: Invalid run parameter(s): {parameter_error}. No tables were synced.")
+            run_error = f"Invalid run parameter(s): {parameter_error}. No tables were synced."
+            log_message(lg, "error", f"{function_name}: {run_error}")
             return False
+
+        run_info.update(get_run_context(dif_spark))
+        log_table = get_dif_logs_table_name(dif_spark, catalog_name, source_type, source_system, lg)
+        log_message(lg, "info", f"Data sync run {run_info['run_id']} for SourceType: {source_type}, SourceSystem: "
+                                f"{source_system}, Category: {data_sync_category}, Frequency: {data_sync_frequency}; "
+                                f"run log table: {log_table or 'none'}")
 
         # Get JDBC options for the source system
         jdbc_options = get_source_system_option(scope_name)
@@ -2461,86 +2689,98 @@ def sync_sap_data_to_raw(dif_spark, catalog_name, source_type, source_system, da
                                                 source_system, data_sync_category,
                                                 data_sync_frequency)
         if not df_sync_collection:
-            function_name = inspect.currentframe().f_code.co_name
-            print(f"{function_name}: No tables found for synchronization.")
+            run_error = "No tables found for synchronization."
+            log_message(lg, "error", f"{function_name}: {run_error}")
             return False
-
-        df_tbl2sync = df_sync_collection[0]
-        s3bucket_log_path = df_tbl2sync.s3bucket_log_path
-
-        # Setup logging
-        lg, file_handler = setup_logging('INFO', logfile_prefix, log_dir, fq_log_filename)
-        if lg is None:
-            function_name = inspect.currentframe().f_code.co_name
-            print(f"{function_name}: Logging could not be set up for {fq_log_filename}.")
-            return False
+        tables_total = len(df_sync_collection)
 
         # Validate audit_columns once for the run (fix plan 3.4); every table needs it
-        audit_columns_error = validate_audit_columns(getattr(df_tbl2sync, "audit_columns", None))
+        audit_columns_error = validate_audit_columns(getattr(df_sync_collection[0], "audit_columns", None))
         if audit_columns_error:
-            lg.error(f"Invalid source_system.audit_columns for SourceSystem {source_system}: {audit_columns_error}. No tables were synced.")
+            run_error = (f"Invalid source_system.audit_columns for SourceSystem {source_system}: {audit_columns_error}. "
+                         f"No tables were synced.")
+            log_message(lg, "error", run_error)
             return False
 
         # Two selected config rows must not load the same target table (fix plan 5.13, owner 2026-12-17)
         duplicate_targets = find_duplicate_target_tables(df_sync_collection)
         if duplicate_targets:
-            lg.error(f"Duplicate config rows: more than one row in {catalog_name}.{source_type}_source_table loads "
-                     f"{', '.join(duplicate_targets)}. Fix the config; no tables were synced.")
+            run_error = (f"Duplicate config rows: more than one row in {catalog_name}.{source_type}_source_table loads "
+                         f"{', '.join(duplicate_targets)}. Fix the config; no tables were synced.")
+            log_message(lg, "error", run_error)
             return False
 
-        lg.info(f"Data sync started for SourceType: {source_type}, SourceSystem: {source_system}, Category: {data_sync_category}, Frequency: {data_sync_frequency}")
+        log_message(lg, "info", f"Data sync started for SourceType: {source_type}, SourceSystem: {source_system}, "
+                                f"Category: {data_sync_category}, Frequency: {data_sync_frequency}")
 
         # Process each table in the sync collection
         for df_tbl2sync in df_sync_collection:
+            take_run_lines()                # lines so far belong to the run record; the table's lines start here
             table_identifier = f"{df_tbl2sync.target_catalog}.{df_tbl2sync.target_schema}.{df_tbl2sync.target_table}"
-            lg.info(f"Sync started for table: {table_identifier}")
-            print(f"Sync started for table: {table_identifier}")
-
             sync_rec = init_sync_rec(df_tbl2sync)
+            sync_rec["table_start_utc"] = datetime.now(timezone.utc)
+            log_message(lg, "info", f"Sync started for table: {table_identifier}")
 
             # Validate computed columns JSON if available
             if df_tbl2sync.computed_column and validate_source_system_table_data(df_tbl2sync.computed_column, lg):
-                lg.error(f"Invalid computed column JSON for table: {table_identifier}")
+                log_message(lg, "error", f"Invalid computed column JSON for table: {table_identifier}")
                 sync_rec["error"] = "Invalid computed_column JSON"
-                lg.error("Sync Summary: " + json.dumps(sync_rec, indent=4, sort_keys=True, default=str))
-                failed_tables.append(table_identifier)
-                continue  # Skip this table and move to the next
-
-            # Load data from source system
-            if not load_data_from_source_system(dif_spark, jdbc_options, df_tbl2sync, sync_rec, lg):
-                lg.error(f"Sync Error: Failed to sync data to target table: {table_identifier}")
-                failed_tables.append(table_identifier)
+                sync_rec["failed_step"] = "validate computed_column"
+                table_ok = False
             else:
-                # Housekeeping after the load, de-dup and post-sync SQL, only when they succeeded (fix plan D7).
-                # A failure is a warning, not a table failure. It runs before "Sync completed" so its timings
-                # stay in the table's log segment.
-                if not vacuum_and_optimize(dif_spark, df_tbl2sync, lg, sync_rec):
-                    lg.warning(f"Housekeeping (OPTIMIZE/VACUUM) did not complete for table: {table_identifier}")
-                lg.info(f"Sync completed for table: {table_identifier}")
+                table_ok = load_data_from_source_system(dif_spark, jdbc_options, df_tbl2sync, sync_rec, lg)
 
-        lg.info(f"Data sync completed for SourceType: {source_type}, SourceSystem: {source_system}, Category: {data_sync_category}, Frequency: {data_sync_frequency}. Tables: {len(df_sync_collection)}, failed: {len(failed_tables)}")
+            if table_ok:
+                # Housekeeping after the load, de-dup and post-sync SQL, only when they succeeded (fix plan D7).
+                # A failure is a warning, not a table failure.
+                if not vacuum_and_optimize(dif_spark, df_tbl2sync, lg, sync_rec):
+                    add_sync_warning(sync_rec, lg, f"Housekeeping (OPTIMIZE/VACUUM) did not complete for table: "
+                                                   f"{table_identifier} (see log_messages).")
+                sync_rec["clustering_after"] = describe_clustering(dif_spark, table_identifier, lg)
+                log_message(lg, "info", f"Sync completed for table: {table_identifier}")
+            else:
+                log_message(lg, "error", f"Sync Error: Failed to sync data to target table: {table_identifier}")
+                failed_tables.append(table_identifier)
+
+            # One record per table, after housekeeping (plan L4)
+            sync_rec["sync_status"] = "completed" if table_ok else "failed"
+            sync_rec["table_end_utc"] = datetime.now(timezone.utc)
+            sync_rec["table_time_in_minutes"] = round(
+                (sync_rec["table_end_utc"] - sync_rec["table_start_utc"]).total_seconds() / 60, 2)
+            record = build_table_record(df_tbl2sync, sync_rec, run_info, buffer.take() if buffer is not None else [])
+            table_records.append(record)
+            if not write_log_records(dif_spark, log_table, [record], lg):
+                run_warnings.append(f"The record of table {table_identifier} was not written to the run log table.")
+
+        log_message(lg, "info", f"Data sync completed for SourceType: {source_type}, SourceSystem: {source_system}, "
+                                f"Category: {data_sync_category}, Frequency: {data_sync_frequency}. "
+                                f"Tables: {tables_total}, failed: {len(failed_tables)}")
         if failed_tables:
-            lg.error(f"Failed tables: {', '.join(failed_tables)}")
+            run_error = f"Failed tables: {', '.join(failed_tables)}"
+            log_message(lg, "error", run_error)
             return False
+        status = True
         return True
     except Exception as e:
-        function_name = inspect.currentframe().f_code.co_name
-        log_message(lg, "error", f"{function_name}: Error during sync process: {e}")
+        run_error = f"Error during sync process: {e}"
+        log_message(lg, "error", f"{function_name}: {run_error}")
         return False
 
     finally:
-        # Ensure log file is closed and uploaded to S3, then print the parsed run summary.
-        # Only when logging was set up; otherwise the original return value or exception is kept.
-        if file_handler:
-            file_handler.close()
-            lg.removeHandler(file_handler)
-            if s3bucket_log_path:
-                upload_logfile_to_s3(file_handler.baseFilename, s3bucket_log_path, s3logfilename)
-            try:
-                df = parse_sync_log(file_handler.baseFilename)
-                print(df.to_csv(sep=';', index=False))
-            except Exception as err_text:
-                print(f"Could not parse log file {file_handler.baseFilename}: {err_text}")
+        # The run record is written last, also when the run stopped early; then the retention DELETE and the
+        # printed summary. None of this changes the return value or hides an exception.
+        try:
+            take_run_lines()
+            run_record = build_run_record(run_info, "completed" if status else "failed", run_start,
+                                          datetime.now(timezone.utc), tables_total, failed_tables, run_error,
+                                          run_warnings, run_messages)
+            write_log_records(dif_spark, log_table, [run_record], lg)
+            delete_old_log_records(dif_spark, log_table, run_info, lg)
+            print_run_summary(table_records)
+        except Exception as err_text:
+            print(f"{function_name}: could not finish the run log: {err_text}")
+        finally:
+            close_logging(lg)
 
 
 def get_src_columns_as_list(df_column_map: DataFrame, prefix: str, default_order: str = "asc", quote_char: str = '"', aliasing: str = "No")-> str:
