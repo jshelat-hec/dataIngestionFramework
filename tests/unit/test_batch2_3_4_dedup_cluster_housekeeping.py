@@ -40,11 +40,32 @@ class _Row(dict):
         return dict(self)
 
 
+class _Type:
+    def __init__(self, name):
+        self._name = name
+
+    def typeName(self):
+        return self._name
+
+
+class _Schema:
+    def __init__(self, columns):
+        self.fields = [SimpleNamespace(name=n, dataType=_Type(t)) for n, t in columns.items()]
+
+
+# columns of the fake target table, read by spark.table(...).schema (validate_cluster_columns, fix plan 3.5)
+_COLUMNS = {"MANDT": "string", "STSMA": "string", "ESTAT": "string", "/PRA/DOC_NO": "string"}
+
+
 class _FakeSpark:
     """Records queries; answers by the first matching prefix in `responses` (value or exception)."""
-    def __init__(self, responses=None):
+    def __init__(self, responses=None, columns=None):
         self.queries = []
         self.responses = responses or {}
+        self.columns = _COLUMNS if columns is None else columns
+
+    def table(self, name):
+        return SimpleNamespace(schema=_Schema(self.columns))
 
     def sql(self, query):
         q = " ".join(query.split())
@@ -71,7 +92,7 @@ def _tbl(**extra):
     ("_AUTO_", ("auto", [])), (" _auto_ ", ("auto", [])),
     ("MANDT, STSMA,ESTAT", ("columns", ["MANDT", "STSMA", "ESTAT"])),
     ("`/PRA/DOC_NO`, `MANDT`", ("columns", ["/PRA/DOC_NO", "MANDT"])),
-    ("_ATUO_", ("columns", ["_ATUO_"])),          # a typo is a column name; ALTER fails and is logged (item 3.5)
+    ("_ATUO_", ("columns", ["_ATUO_"])),          # a typo is a column name; validate_cluster_columns rejects it (item 3.5)
 ])
 def test_3_2_parse_liquid_cluster_expression(value, expected):
     assert dif.parse_liquid_cluster_expression(value) == expected
@@ -145,11 +166,12 @@ def test_3_2_no_expression_auto_already_on_makes_no_change():
 
 
 def test_3_2_failed_alter_returns_false_and_logs(caplog):
-    spark = _FakeSpark({**_detail(False, []), "ALTER TABLE": ValueError("DELTA_COLUMN_NOT_FOUND_IN_SCHEMA")})
+    # a valid column list that Databricks still rejects (since item 3.5, typos never reach the ALTER)
+    spark = _FakeSpark({**_detail(False, []), "ALTER TABLE": ValueError("DELTA_CLUSTERING_COLUMN_MISSING_STATS")})
     lg = logging.getLogger("t32")
     with caplog.at_level(logging.ERROR, logger="t32"):
-        assert dif.sync_liquid_cluster(spark, _tbl(liquid_cluster_expression="_ATUO_"), None, lg) is False
-    assert "DELTA_COLUMN_NOT_FOUND_IN_SCHEMA" in caplog.text
+        assert dif.sync_liquid_cluster(spark, _tbl(liquid_cluster_expression="MANDT"), None, lg) is False
+    assert "DELTA_CLUSTERING_COLUMN_MISSING_STATS" in caplog.text
 
 
 # ---------------------------------------------------------------- 2.1 / D3: de-dup SQL
@@ -378,7 +400,7 @@ def test_4_1_flag_not_set_without_column_change(detail, expression):
 def test_4_1_failed_alter_does_not_set_flag():
     spark = _FakeSpark({**_detail(False, ["MANDT"]), "ALTER TABLE": ValueError("DELTA_COLUMN_NOT_FOUND_IN_SCHEMA")})
     sync_rec = {"cluster_keys_changed": False}
-    assert dif.sync_liquid_cluster(spark, _tbl(liquid_cluster_expression="NOPE"), None, None, sync_rec) is False
+    assert dif.sync_liquid_cluster(spark, _tbl(liquid_cluster_expression="STSMA"), None, None, sync_rec) is False
     assert sync_rec["cluster_keys_changed"] is False
 
 

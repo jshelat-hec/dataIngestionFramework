@@ -20,6 +20,7 @@ Test environment: Dev workspace `hilcorp-ops-dev.cloud.databricks.com` (CLI prof
 | `run_v3_no_widgets.py` | `dif_version3/tests/run_v3_no_widgets` | Item 5.11: runs the entry-point notebook with no widgets. The task is expected to **fail** with "Missing job parameters (widgets) ...". |
 | `test_i6_bkpf_post_sync.py` | `dif_version3/tests/test_i6_bkpf_post_sync` | I6 with the real `bkpf` `post_sync_sql`: syncs `bkpf` only, checks the post-sync log lines and the `DELETE` on `bseg`. **Loads data** into `bkpf` and **deletes** `bseg` rows without a header; prints the `RESTORE` statement for `bseg`. |
 | `batch5_9_13_runs.json` | — | Run spec: the three notebooks above, in that order (each runs even if the one before failed). |
+| `test_item3_5_cluster_validation.py`, `item3_5_runs.json` | `dif_version3/tests/test_item3_5_cluster_validation` | Item 3.5 (I17): `liquid_cluster_expression` validation on scratch table `zz_dif_cluster_valid_test` (created and dropped), then a MISC sync with the `tj30` row patched in memory to `MANDT, NOPE`; checks the warning in the log, the parsed summary and the printed CSV. **Loads data** into `tj30` and `tj30t`. |
 
 ## Usage
 

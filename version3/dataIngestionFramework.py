@@ -42,7 +42,8 @@ def init_sync_rec(df_tbl2sync: Row) -> dict:
             "sync_time_in_minutes": None,
             "dedup_rows_deleted": 0,
             "dedup_tied_keys": 0,           # keys whose newest copies share the same timestamp; kept, not deleted
-            "cluster_keys_changed": False   # set by sync_liquid_cluster; housekeeping runs OPTIMIZE FULL only then (fix plan 4.1)
+            "cluster_keys_changed": False,  # set by sync_liquid_cluster; housekeeping runs OPTIMIZE FULL only then (fix plan 4.1)
+            "warnings": []                  # problems that do not fail the table, e.g. clustering not applied (fix plan 3.5)
         }
         return sync_rec
     except AttributeError as err_text:
@@ -64,6 +65,20 @@ def log_message(lg: Optional[logging.Logger], level: str, message: str) -> None:
         getattr(lg, level)(message)
     else:
         print(message)
+
+
+def add_sync_warning(sync_rec: Optional[dict], lg: Optional[logging.Logger], message: str) -> None:
+    """
+    Log a warning and keep it in sync_rec["warnings"], so the Sync Summary and the parsed run summary show it.
+    For problems that do not fail the table (fix plan 3.5).
+    Args:
+        sync_rec (dict): sync record, may be None
+        lg (logging.Logger): logging handle, may be None
+        message (str): warning text
+    """
+    log_message(lg, "warning", message)
+    if sync_rec is not None:
+        sync_rec.setdefault("warnings", []).append(message)
 
 
 def has_value(value) -> bool:
@@ -1123,6 +1138,74 @@ def parse_liquid_cluster_expression(liquid_cluster_expression: Optional[str]) ->
     return "columns", [c.strip().strip("`").strip() for c in value.split(",") if c.strip().strip("`").strip()]
 
 
+# Liquid clustering limits (https://docs.databricks.com/aws/en/tables/clustering, read 2026-12-21):
+# at most four keys; keys must be date, timestamp, timestamp_ntz, string, integer types, float, double or decimal.
+# char and varchar are stored as string. Names are Spark DataType.typeName() values.
+MAX_CLUSTER_KEYS = 4
+CLUSTER_KEY_TYPES = {"date", "timestamp", "timestamp_ntz", "string", "char", "varchar",
+                     "integer", "long", "short", "byte", "float", "double", "decimal"}
+
+
+def get_table_column_types(dif_spark: SparkSession, table_name: str, lg: Optional[logging.Logger] = None) -> Optional[dict]:
+    """
+    Read the columns of a table and their Spark type names from the table schema (metadata only, no data read).
+    Args:
+        dif_spark (SparkSession): Active Spark session
+        table_name (str): fully qualified table name
+        lg (logging.Logger): logging handle
+    Returns:
+        Optional[dict]: {column name: type name, e.g. "string", "decimal", "binary"}, or None if it could not be read
+    """
+    try:
+        return {field.name: field.dataType.typeName() for field in dif_spark.table(table_name).schema.fields}
+    except Exception as err_text:
+        function_name = inspect.currentframe().f_code.co_name
+        log_message(lg, "error", f"Function: {function_name} Could not read the columns of {table_name}: {err_text}")
+        return None
+
+
+def validate_cluster_columns(liquid_cluster_expression: Optional[str], column_types: dict) -> List[str]:
+    """
+    Check a column-list liquid_cluster_expression against the target table's columns (fix plan 3.5).
+    Rules: no empty entries, no column listed twice, at most MAX_CLUSTER_KEYS keys, every key a column of the
+    table (names compared case-insensitively, backticks removed), and every key of a type in CLUSTER_KEY_TYPES.
+    Args:
+        liquid_cluster_expression (str): config value, e.g. "MANDT, `/PRA/DOC_NO`"
+        column_types (dict): {column name: type name} of the target table, from get_table_column_types
+    Returns:
+        List[str]: the problems found; empty when the expression is valid
+    """
+    entries = [e.strip().strip("`").strip() for e in (liquid_cluster_expression or "").split(",")]
+    problems = []
+    if any(not e for e in entries):
+        problems.append("the list has an empty entry")
+    keys = [e for e in entries if e]
+
+    unique_keys, repeated = {}, []          # lower-case name -> name as configured, first occurrence kept
+    for key in keys:
+        if key.lower() in unique_keys:
+            if unique_keys[key.lower()] not in repeated:
+                repeated.append(unique_keys[key.lower()])
+        else:
+            unique_keys[key.lower()] = key
+    if repeated:
+        problems.append(f"listed more than once: {', '.join(repeated)}")
+
+    if len(unique_keys) > MAX_CLUSTER_KEYS:
+        problems.append(f"{len(unique_keys)} keys; Databricks allows at most {MAX_CLUSTER_KEYS}")
+
+    columns = {name.lower(): (name, str(type_name).lower()) for name, type_name in column_types.items()}
+    missing = [k for low, k in unique_keys.items() if low not in columns]
+    if missing:
+        problems.append(f"not a column of the table: {', '.join(missing)}")
+
+    unsupported = [f"{columns[low][0]} ({columns[low][1]})" for low in unique_keys
+                   if low in columns and columns[low][1] not in CLUSTER_KEY_TYPES]
+    if unsupported:
+        problems.append(f"type not supported for a clustering key: {', '.join(unsupported)}")
+    return problems
+
+
 def sync_liquid_cluster(dif_spark: SparkSession, df_tbl2sync: Row, df_column_map: Optional[DataFrame] = None, lg: Optional[logging.Logger] = None,
                         sync_rec: Optional[dict] = None) -> bool:
     """
@@ -1133,29 +1216,34 @@ def sync_liquid_cluster(dif_spark: SparkSession, df_tbl2sync: Row, df_column_map
       1. NULL, empty or '_AUTO_' (any case): ALTER TABLE ... CLUSTER BY AUTO, unless automatic clustering
          is already on (fix plan D6: tables without an expression use automatic clustering).
       2. A column list: ALTER TABLE ... CLUSTER BY (`col1`, `col2`, ...), unless the table is already
-         clustered by those columns in that order (names compared case-insensitively). When this ALTER
-         succeeds, sync_rec["cluster_keys_changed"] is set to True, so housekeeping runs OPTIMIZE FULL
-         in this sync only (fix plan 4.1).
+         clustered by those columns in that order (names compared case-insensitively). Before the ALTER,
+         the list is checked against the table's columns (validate_cluster_columns, fix plan 3.5); an invalid
+         list is not applied. When this ALTER succeeds, sync_rec["cluster_keys_changed"] is set to True,
+         so housekeeping runs OPTIMIZE FULL in this sync only (fix plan 4.1).
+    A clustering problem does not fail the table (D2). It is logged as a warning and added to
+    sync_rec["warnings"], so the Sync Summary and the parsed run summary show it (fix plan 3.5).
     Args:
         dif_spark (SparkSession): Active Spark session
         df_tbl2sync (Row): Row containing table synchronization metadata
         df_column_map (DataFrame): not used; kept for call compatibility
         lg (logging.Logger): logging handle
-        sync_rec (dict): optional; receives "cluster_keys_changed"
+        sync_rec (dict): optional; receives "cluster_keys_changed" and "warnings"
     Returns:
         bool: True if the clustering matches the config (changed or not), False on error.
     """
     table_name = f"{df_tbl2sync.target_catalog}.{df_tbl2sync.target_schema}.{df_tbl2sync.target_table}"
     function_name = inspect.currentframe().f_code.co_name
     query_str = ""
+    not_changed = f"Liquid clustering for {table_name} not changed"
     try:
-        mode, columns = parse_liquid_cluster_expression(df_tbl2sync.liquid_cluster_expression)
+        expression = df_tbl2sync.liquid_cluster_expression
+        mode, columns = parse_liquid_cluster_expression(expression)
         if mode == "none":
             mode = "auto"               # D6: no expression means automatic clustering
 
         current = get_table_clustering(dif_spark, table_name, lg)
         if current is None:
-            log_message(lg, "error", f"Function: {function_name} Could not read the clustering of {table_name}")
+            add_sync_warning(sync_rec, lg, f"{not_changed}: could not read its current clustering.")
             return False
         current_auto, current_columns = current
 
@@ -1166,9 +1254,20 @@ def sync_liquid_cluster(dif_spark: SparkSession, df_tbl2sync: Row, df_column_map
         else:
             if not current_auto and [c.lower() for c in current_columns] == [c.lower() for c in columns]:
                 return True
+            column_types = get_table_column_types(dif_spark, table_name, lg)
+            if column_types is None:
+                add_sync_warning(sync_rec, lg, f"{not_changed}: could not read its columns to check "
+                                               f"liquid_cluster_expression '{expression}'.")
+                return False
+            problems = validate_cluster_columns(expression, column_types)
+            if problems:
+                add_sync_warning(sync_rec, lg, f"{not_changed}: liquid_cluster_expression '{expression}' is not valid: "
+                                               f"{'; '.join(problems)}. Fix the config row.")
+                return False
             query_str = f"ALTER TABLE {table_name} CLUSTER BY (" + ", ".join(f"`{c}`" for c in columns) + ")"
 
         if exec_query(dif_spark, {}, query_str, lg) is None:
+            add_sync_warning(sync_rec, lg, f"{not_changed}: {query_str} failed (error logged above).")
             return False
         log_message(lg, "info", f"Liquid clustering for {table_name} changed: {query_str}")
         if mode == "columns" and sync_rec is not None:
@@ -1177,6 +1276,7 @@ def sync_liquid_cluster(dif_spark: SparkSession, df_tbl2sync: Row, df_column_map
 
     except Exception as err_text:
         log_message(lg, "error", f"Function: {function_name} Query: {query_str} Error: {err_text}")
+        add_sync_warning(sync_rec, lg, f"{not_changed}: unexpected error in {function_name}: {err_text}")
         return False
 
 
@@ -2170,6 +2270,8 @@ def parse_sync_log_segment(segment: str, log_regex_pattern: dict) -> dict:
             "Target Adjusted Timestamp1": sync.get("adjusted_target_timestamp1"),
             "Target Adjusted Timestamp2": sync.get("adjusted_target_timestamp2"),
             "Error": sync.get("error"),
+            # problems that did not fail the table (fix plan 3.5); logs written before it have no "warnings"
+            "Warnings": " | ".join(str(w) for w in (sync.get("warnings") or [])) or None,
             "Filter Expression": sync.get("filter_expression"),
             "Load Type": sync.get("load_type"),
             "Records Deleted": sync.get("records_deleted"),

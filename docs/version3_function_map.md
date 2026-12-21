@@ -180,23 +180,30 @@ flowchart TD
 
 ## 5. After the load: clustering, de-dup, post-sync SQL
 
-### `sync_liquid_cluster` (1180)
+### `sync_liquid_cluster` (1209)
+
+Every path that leaves the clustering unchanged because of a problem logs a warning and adds it to `sync_rec["warnings"]` (`add_sync_warning`, item 3.5). The table still completes (D2); the Sync Summary and the parsed run summary ("Warnings" column) show the warning.
 
 ```mermaid
 flowchart TD
-    L0["parse_liquid_cluster_expression (1163)"] --> L1{"mode"}
+    L0["parse_liquid_cluster_expression (1124)"] --> L1{"mode"}
     L1 -- "NULL, empty or _AUTO_" --> LA["auto (D6)"]
     L1 -- "column list" --> LC["columns"]
-    LA --> G["get_table_clustering (1129)<br/>DESCRIBE DETAIL"]
+    LA --> G["get_table_clustering (1090)<br/>DESCRIBE DETAIL"]
     LC --> G
     G --> G1{"read ok?"}
-    G1 -- no --> E["log error, return False"]
+    G1 -- no --> E["warning, return False"]
     G1 -- "yes, auto mode" --> A1{"clusterByAuto already on?"}
     A1 -- yes --> NC["no change"]
     A1 -- no --> A2["ALTER TABLE ... CLUSTER BY AUTO"]
     G1 -- "yes, column mode" --> C1{"same columns, same order?"}
     C1 -- yes --> NC
-    C1 -- no --> C2["ALTER TABLE ... CLUSTER BY (cols)<br/>sync_rec cluster_keys_changed = True"]
+    C1 -- no --> V0["get_table_column_types (1149)<br/>table schema"]
+    V0 --> V1{"validate_cluster_columns (1167)<br/>columns exist, supported types,<br/>at most 4, no repeats or empty entries"}
+    V1 -- "invalid or schema not read" --> E
+    V1 -- valid --> C2["ALTER TABLE ... CLUSTER BY (cols)<br/>sync_rec cluster_keys_changed = True"]
+    A2 -- "ALTER failed" --> E
+    C2 -- "ALTER failed" --> E
 
     classDef warn fill:#fff3cd,stroke:#997404,color:#000
     class E warn
@@ -282,7 +289,8 @@ flowchart LR
 | Function | Line | Role | Called by |
 |---|---|---|---|
 | `exec_query` | 128 | Runs a query with `spark.sql` (empty JDBC options) or over JDBC on HANA; logs errors; raises only with `raise_on_error`; binds `args` | 21 functions |
-| `log_message` | 55 | Logs to the run logger, or prints when there is none | 15 functions |
+| `log_message` | 56 | Logs to the run logger, or prints when there is none | 17 functions |
+| `add_sync_warning` | 70 | Logs a warning and adds it to `sync_rec["warnings"]` (item 3.5) | `sync_liquid_cluster` |
 | `has_value` | 69 | Not NULL and not blank (one rule for config values, 5.1) | `is_incremental`, `add_additional_columns`, `build_where_clause_for_sync`, `run_post_sync_sql`, `sync_table_data`, `load_data_from_source_system` |
 | `is_incremental` | 80 | `timestamp_expression` or `timestamp_query` set | `check_and_create_target_table`, `get_target_table_timestamp`, `load_data_from_source_system` |
 | `escape_sql_string` | 116 | Escapes `\`, `'` and `"` in comments (5.15) | `create_target_table`, `add_target_table_comments`, `add_additional_columns` |
