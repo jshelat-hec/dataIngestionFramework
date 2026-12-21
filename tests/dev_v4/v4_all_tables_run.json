@@ -6,7 +6,7 @@
       "task_key": "v4_all_tables",
       "existing_cluster_id": "0608-022458-88rhs0bf",
       "notebook_task": {
-        "notebook_path": "/Workspace/Users/jshelat@hilcorp.com/dif_version4/sap_databricks_sync_sdk/src/sap2databricks_raw_layer_main",
+        "notebook_path": "/Workspace/Users/jshelat@hilcorp.com/dif_version4/tests/run_v4_sync",
         "source": "WORKSPACE",
         "base_parameters": {
           "catalog_name": "bi_test.db_jobctl",

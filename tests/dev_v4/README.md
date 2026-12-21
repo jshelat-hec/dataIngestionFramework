@@ -7,6 +7,8 @@ Test environment: the same as version 3 (Dev workspace `hilcorp-ops-dev.cloud.da
 | `deploy_v4.ps1` | — | Uploads `version4/` and the notebooks below to `/Workspace/Users/jshelat@hilcorp.com/dif_version4`. Re-run after every code change. |
 | `test_v4_run_log.py` | `dif_version4/tests/test_v4_run_log` | Run log table: a MISC sync (one run record, one table record per table, log lines, ids, counts, times, clustering, output), the scoped one-year retention, and a run that finds no tables. Removes its own test records. **Loads data** into `tj30` and `tj30t`. |
 | `v4_run_log_runs.json` | — | One-time run spec for `test_v4_run_log`. |
+| `run_v4_sync.py` | `dif_version4/tests/run_v4_sync` | Puts the deployment on `sys.path` and runs the real entry-point notebook with the widget values. **Loads data.** |
+| `v4_all_tables_run.json` | — | Run spec: `run_v4_sync` with category `%` and frequency `%` (every active Dev config row), 12-hour timeout. |
 
 ```powershell
 pwsh tests/dev_v4/deploy_v4.ps1
