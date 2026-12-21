@@ -1,0 +1,14 @@
+# Dev integration test harness for version4
+
+Test environment: the same as version 3 (Dev workspace `hilcorp-ops-dev.cloud.databricks.com`, CLI profile `DEV`, config and target schema `bi_test.db_jobctl`, cluster `0608-022458-88rhs0bf`). Since item 4.5 (2026-12-21), `bi_test.db_jobctl.source_system` has the version 4 columns, so version 3 no longer runs in Dev (decision L12 in `version4/version4_fix_plan.md`).
+
+| File | Deployed as | Purpose |
+|---|---|---|
+| `deploy_v4.ps1` | — | Uploads `version4/` and the notebooks below to `/Workspace/Users/jshelat@hilcorp.com/dif_version4`. Re-run after every code change. |
+| `test_v4_run_log.py` | `dif_version4/tests/test_v4_run_log` | Run log table: a MISC sync (one run record, one table record per table, log lines, ids, counts, times, clustering, output), the scoped one-year retention, and a run that finds no tables. Removes its own test records. **Loads data** into `tj30` and `tj30t`. |
+| `v4_run_log_runs.json` | — | One-time run spec for `test_v4_run_log`. |
+
+```powershell
+pwsh tests/dev_v4/deploy_v4.ps1
+databricks jobs submit --json "@tests/dev_v4/v4_run_log_runs.json" --no-wait --profile DEV
+```
