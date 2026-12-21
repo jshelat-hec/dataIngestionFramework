@@ -1,5 +1,5 @@
 {
-  "run_name": "dif_version3 acdoca sync (ACCT limited to acdoca; item 3.5 clustering warning)",
+  "run_name": "dif_version3 acdoca sync (ACCT limited to acdoca; clustering checked against the config)",
   "timeout_seconds": 14400,
   "tasks": [
     {
@@ -14,8 +14,7 @@
           "source_system": "s4p",
           "data_sync_category": "ACCT",
           "data_sync_frequency": "IntraDaily",
-          "table": "acdoca",
-          "expected_warning": "not a column of the table: GHAJR"
+          "table": "acdoca"
         }
       },
       "libraries": [
