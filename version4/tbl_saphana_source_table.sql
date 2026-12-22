@@ -4,7 +4,7 @@ CREATE TABLE bi_test.db_jobctl.saphana_source_table (
   source_table STRING COLLATE UTF8_BINARY COMMENT 'name of the table in the source system',
   target_table STRING COLLATE UTF8_BINARY COMMENT 'name of Databricks target table',
   filter_expression STRING COLLATE UTF8_BINARY COMMENT 'filter expression to filter data from source object (horizontal filtering)',
-  partition_expression STRING COLLATE UTF8_BINARY COMMENT 'not supported in version 3: ignored with a warning; target tables are not partitioned. Use liquid_cluster_expression instead',
+  partition_expression STRING COLLATE UTF8_BINARY COMMENT 'not supported in versions 3 and 4: ignored with a warning; target tables are not partitioned. Use liquid_cluster_expression instead',
   timestamp_expression STRING COLLATE UTF8_BINARY COMMENT 'Use case 1) filter source data using timestamp column(s) - aids with incremental refresh/data-sync 2) join to master/ancillary table when master/ancillary table contains timestamp value(s)',
   timestamp_query STRING COLLATE UTF8_BINARY COMMENT 'Use case: 1) query to run against source object to retrieve timestamp value(s), if any - these values are updated in the "timestamps" table and used to filter source data during the next refresh/data-sync cycle',
   batch_size INT COMMENT 'number of source records to fetch in a single read operation',

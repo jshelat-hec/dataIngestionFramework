@@ -2568,9 +2568,11 @@ def build_dedup_queries(target_table_name: str, dup_view_name: str, pk_column_na
     """
     Build the SQL statements used by dedup_target_table.
 
-    The whole table is checked on every run, as in version 2, so duplicates left by an earlier failed or skipped
-    de-dup are removed by the next run (fix plan 2.5, owner 2026-12-17). A key is a duplicate when it has more
-    than one row. For each duplicate key the copies older than the newest copy (by ts_column) are deleted.
+    Scope (version 4, plan L15): without since_utc_micros the whole table is checked, as in versions 2 and 3, so
+    duplicates left by an earlier failed or skipped de-dup are removed by the next run (fix plan 2.5, owner
+    2026-12-17). With since_utc_micros (dedup_scope 'incremental') only keys that have a row inserted at or after
+    the cutoff are checked; the caller sets the cutoff so that it covers every row inserted since the last
+    completed de-dup. A key is a duplicate when it has more than one row. For each duplicate key the copies older than the newest copy (by ts_column) are deleted.
     Copies that share the newest timestamp are kept and counted as ties, so a key never loses all its rows (D3).
     Only primary key columns and ts_column are compared (no cluster columns).
 
@@ -2647,14 +2649,17 @@ def dedup_target_table(dif_spark: SparkSession, df_tbl2sync: Row, df_column_map,
                        sync_rec: Optional[dict] = None) -> bool:
     """
     Remove duplicate rows by primary key from the target table, keeping the newest copy of each key.
-    The whole table is checked on every run, also when no rows were loaded, as in version 2 (fix plan 2.5).
+    Runs on every sync, also when no rows were loaded (fix plan 2.5). The scope comes from
+    sync_rec["dedup_since_utc"] (version 4, plan L15), set by set_dedup_scope: None checks the whole table;
+    a cutoff (dedup_scope 'incremental') checks only keys with a row inserted at or after it.
     Copies that share the newest timestamp are kept and logged as ties (see build_dedup_queries).
     Args:
         dif_spark (SparkSession): Active Spark session
         df_tbl2sync (Row): Row containing table synchronization metadata
         df_column_map (DataFrame): DataFrame containing column mapping information.
         lg (logging.Logger): Logger for logging task status and errors
-        sync_rec (dict): sync record; written: dedup_rows_deleted, dedup_tied_keys
+        sync_rec (dict): sync record; read: dedup_since_utc (None or missing: whole table); written:
+                         dedup_rows_deleted, dedup_tied_keys, dedup_time_in_minutes
     Returns:
         bool: True if deduplication was successful or not needed, False otherwise
     """
