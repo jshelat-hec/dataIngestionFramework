@@ -43,11 +43,11 @@ details["context"] = context
 
 # ---------------------------------------------------------------- Part A: old records for the retention check
 old = datetime.now(timezone.utc) - timedelta(days=400)
-base = {"source_type": source_type, "source_system": source_system, "data_sync_frequency": "IntraDaily",
+base = {"source_type": source_type, "source_system": source_system, "run_data_sync_frequency": "IntraDaily",
         "dif_config_catalog_schema": catalog_name, "record_type": "run", "logged_at_utc": old, "run_status": "completed"}
 checks["A_old_records_written"] = dif.write_log_records(spark, log_table, [
-    dict(base, run_id="zz_v4_old_misc", data_sync_category="MISC"),
-    dict(base, run_id="zz_v4_old_other", data_sync_category="ZZ_V4_TEST")])
+    dict(base, run_id="zz_v4_old_misc", run_data_sync_category="MISC"),
+    dict(base, run_id="zz_v4_old_other", run_data_sync_category="ZZ_V4_TEST")])
 
 # ---------------------------------------------------------------- Part B: MISC sync
 test_start = datetime.now(timezone.utc)
@@ -63,7 +63,7 @@ def micros(ts):
 
 
 rows = [r.asDict(recursive=True) for r in spark.sql(
-    f"SELECT * FROM {log_table} WHERE source_type = :st AND source_system = :ss AND data_sync_category = 'MISC' "
+    f"SELECT * FROM {log_table} WHERE source_type = :st AND source_system = :ss AND run_data_sync_category = 'MISC' "
     f"AND unix_micros(logged_at_utc) >= :start", args={"st": source_type, "ss": source_system,
                                                        "start": micros(test_start)}).collect()]
 run_ids = {r["run_id"] for r in rows}
@@ -137,7 +137,7 @@ with contextlib.redirect_stdout(io.StringIO()):
     c_status = dif.sync_sap_data_to_raw(spark, catalog_name, source_type, source_system, "ZZ_V4_NOSUCH", "IntraDaily")
 c_rows = [r.asDict() for r in spark.sql(
     f"SELECT record_type, run_status, error, tables_total, tables_failed FROM {log_table} "
-    f"WHERE data_sync_category = 'ZZ_V4_NOSUCH' AND unix_micros(logged_at_utc) >= :start",
+    f"WHERE run_data_sync_category = 'ZZ_V4_NOSUCH' AND unix_micros(logged_at_utc) >= :start",
     args={"start": micros(c_start)}).collect()]
 checks["C_returned_false"] = c_status is False
 checks["C_one_failed_run_record"] = c_rows == [{"record_type": "run", "run_status": "failed",
@@ -146,9 +146,9 @@ checks["C_one_failed_run_record"] = c_rows == [{"record_type": "run", "run_statu
 details["C"] = c_rows
 
 # ---------------------------------------------------------------- clean up the test records
-spark.sql(f"DELETE FROM {log_table} WHERE run_id LIKE 'zz_v4_%' OR data_sync_category = 'ZZ_V4_NOSUCH'")
+spark.sql(f"DELETE FROM {log_table} WHERE run_id LIKE 'zz_v4_%' OR run_data_sync_category = 'ZZ_V4_NOSUCH'")
 checks["test_records_removed"] = spark.sql(
-    f"SELECT count(*) FROM {log_table} WHERE run_id LIKE 'zz_v4_%' OR data_sync_category = 'ZZ_V4_NOSUCH'").first()[0] == 0
+    f"SELECT count(*) FROM {log_table} WHERE run_id LIKE 'zz_v4_%' OR run_data_sync_category = 'ZZ_V4_NOSUCH'").first()[0] == 0
 
 result = {"passed": all(checks.values()), "checks": checks, "details": details}
 print(json.dumps(result, indent=2, default=str))

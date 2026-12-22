@@ -55,53 +55,39 @@ Version 4 starts as a copy of `version3/` (code as of commit `34e5b82`, reposito
 
 ## 4. Columns of the log table
 
-The 24 `sync_rec` keys keep their names. "Record" says which record type fills a column; the other type leaves it NULL.
+70 columns in this order (L16, 2026-12-22); `SYNC_LOG_COLUMNS` in the module and `tbl_dif_sync_log.sql` are kept equal by a unit test. "Record" says which record type fills a column; the other type leaves it NULL. `sync_rec` keys keep their names, except `source_object_name` and `target_object_name`, which are not stored (L16).
 
-| Column | Type | Record | Content |
-|---|---|---|---|
-| `record_type` | STRING NOT NULL | both | `run` or `table` |
-| `run_id` | STRING NOT NULL | both | Unique per call of `sync_sap_data_to_raw`; groups a run's records |
-| `logged_at_utc` | TIMESTAMP NOT NULL | both | When the record was written; used by the retention `DELETE` |
-| `source_type`, `source_system` | STRING | both | Run parameters |
-| `data_sync_category`, `data_sync_frequency` | STRING | both | Run parameters as passed (may be a LIKE pattern such as `%`); used by the retention `DELETE` |
-| `dif_config_catalog_schema` | STRING | both | Run parameter `catalog_name` |
-| `job_id`, `job_run_id`, `task_run_id` | BIGINT | both | From the notebook context; NULL for interactive runs |
-| `run_by` | STRING | both | `current_user()` |
-| `error` | STRING | both | Table: failing step and error. Run: why the run failed or stopped |
-| `warnings` | ARRAY<STRING> | both | Problems that did not fail the table |
-| `log_messages` | ARRAY<STRUCT<logged_at_utc: TIMESTAMP, level: STRING, function: STRING, line: INT, message: STRING>> | both | The table's log lines; for the run record, the run-level lines |
-| `run_status` | STRING | run | `completed` or `failed` |
-| `run_start_utc`, `run_end_utc` | TIMESTAMP | run | |
-| `run_time_in_minutes` | DOUBLE | run | |
-| `tables_total`, `tables_failed` | INT | run | |
-| `failed_tables` | ARRAY<STRING> | run | Target table names |
-| `sync_order` | INT | table | From the config row |
-| `table_data_sync_category`, `table_data_sync_frequency` | STRING | table | The config row's own values (differ from the run parameters when the run used a pattern) |
-| `source_schema`, `source_table` | STRING | table | |
-| `target_catalog`, `target_schema`, `target_table` | STRING | table | |
-| `source_object_name`, `target_object_name` | STRING | table | `sync_rec` |
-| `sync_status` | STRING | table | `completed` or `failed` |
-| `failed_step` | STRING | table | Step name alone, e.g. `truncate target table` |
-| `table_created` | BOOLEAN | table | The table was created in this sync |
-| `table_start_utc`, `table_end_utc` | TIMESTAMP | table | Whole table, from start to after housekeeping |
-| `table_time_in_minutes` | DOUBLE | table | |
-| `load_type`, `filter_expression` | STRING | table | `sync_rec` |
-| `target_timestamp1`, `target_timestamp2`, `adjusted_target_timestamp1`, `adjusted_target_timestamp2`, `source_timestamp1`, `source_timestamp2` | STRING | table | `sync_rec`; text because the formats differ by table |
-| `records_read`, `records_inserted`, `records_updated`, `records_deleted` | BIGINT | table | `sync_rec` (L5) |
-| `src_table_record_count`, `tgt_table_record_count` | BIGINT | table | `sync_rec` |
-| `sync_start_time`, `sync_end_time` | TIMESTAMP | table | `sync_rec`: start and end of the read and write phase only, stored as UTC |
-| `sync_time_in_minutes` | DOUBLE | table | `sync_rec` |
-| `batch_size`, `batches` | BIGINT, INT | table | Batch size used and number of `LIMIT/OFFSET` pages |
-| `timestamp_adjustment_minutes` | INT | table | From the config row |
-| `dedup_rows_deleted`, `dedup_tied_keys` | BIGINT | table | `sync_rec` |
-| `dedup_time_in_minutes` | DOUBLE | table | Today only in a log line |
-| `liquid_cluster_expression` | STRING | table | From the config row |
-| `cluster_keys_changed` | BOOLEAN | table | `sync_rec` |
-| `clustering_after` | STRING | table | `AUTO` or the key list, from `DESCRIBE DETAIL` |
-| `optimize_full` | BOOLEAN | table | Today only in a log line |
-| `optimize_time_in_minutes`, `vacuum_time_in_minutes` | DOUBLE | table | Today only in log lines |
-| `post_sync_sql_time_in_minutes` | DOUBLE | table | Today only in a log line |
-| `post_sync_sql_operation`, `post_sync_sql_rows` | STRING, BIGINT | table | Today only in the "Post-sync SQL Metrics" log line |
+| # | Group | Column | Type | Record | Content |
+|---|---|---|---|---|---|
+| 1 | Record | `record_type` | STRING NOT NULL | both | `run` or `table` |
+| 2–4 | Source table | `source_system`, `source_schema`, `source_table` | STRING | table (`source_system` both) | |
+| 5–7 | Target table | `target_catalog`, `target_schema`, `target_table` | STRING | table | |
+| 8–9 | Outcome | `sync_status`, `run_status` | STRING | table / run | `completed` or `failed` |
+| 10 | | `failed_step` | STRING | table | Step name alone, e.g. `truncate target table` |
+| 11 | | `error` | STRING | both | Table: failing step and error. Run: why the run failed or stopped |
+| 12 | | `warnings` | ARRAY<STRING> | both | Problems that did not fail the table or run |
+| 13–16 | Records | `records_read`, `records_inserted`, `records_updated`, `records_deleted` | BIGINT | table | L5: `records_read` equals `records_inserted`; `records_updated` and `records_deleted` 0 until the deletion work |
+| 17 | | `dedup_rows_deleted` | BIGINT | table | Older copies removed by de-dup |
+| 18–19 | | `src_table_record_count`, `tgt_table_record_count` | BIGINT | table | |
+| 20–22 | Duration | `table_time_in_minutes`, `table_start_utc`, `table_end_utc` | DOUBLE, TIMESTAMP | table | Whole table, from start to after housekeeping |
+| 23–25 | | `run_time_in_minutes`, `run_start_utc`, `run_end_utc` | DOUBLE, TIMESTAMP | run | |
+| 26–28 | Run totals | `tables_total`, `tables_failed`, `failed_tables` | INT, INT, ARRAY<STRING> | run | |
+| 29 | Identity | `logged_at_utc` | TIMESTAMP NOT NULL | both | When the record was written; used by the retention `DELETE` |
+| 30 | | `run_id` | STRING NOT NULL | both | Unique per call of `sync_sap_data_to_raw` |
+| 31 | | `source_type` | STRING | both | |
+| 32–33 | | `run_data_sync_category`, `run_data_sync_frequency` | STRING | both | Run parameters as passed (may be a LIKE pattern); used by the retention `DELETE` |
+| 34–35 | | `table_data_sync_category`, `table_data_sync_frequency` | STRING | table | The config row's own values |
+| 36 | | `sync_order` | INT | table | |
+| 37–39 | Load details | `load_type`, `table_created`, `filter_expression` | STRING, BOOLEAN, STRING | table | |
+| 40 | | `timestamp_adjustment_minutes` | INT | table | From the config row |
+| 41–46 | | `target_timestamp1`, `adjusted_target_timestamp1`, `target_timestamp2`, `adjusted_target_timestamp2`, `source_timestamp1`, `source_timestamp2` | STRING | table | Text because the formats differ by table |
+| 47–48 | | `batch_size`, `batches` | BIGINT, INT | table | |
+| 49–51 | | `sync_start_time`, `sync_end_time`, `sync_time_in_minutes` | TIMESTAMP, TIMESTAMP, DOUBLE | table | Read and write phase only, UTC |
+| 52–55 | De-dup details | `dedup_scope`, `dedup_since_utc`, `dedup_tied_keys`, `dedup_time_in_minutes` | STRING, TIMESTAMP, BIGINT, DOUBLE | table | L15 |
+| 56–61 | Clustering and housekeeping | `liquid_cluster_expression`, `cluster_keys_changed`, `clustering_after`, `optimize_full`, `optimize_time_in_minutes`, `vacuum_time_in_minutes` | STRING, BOOLEAN, STRING, BOOLEAN, DOUBLE, DOUBLE | table | |
+| 62–64 | Post-sync SQL | `post_sync_sql_time_in_minutes`, `post_sync_sql_operation`, `post_sync_sql_rows` | DOUBLE, STRING, BIGINT | table | |
+| 65–69 | Job context | `dif_config_catalog_schema`, `job_id`, `job_run_id`, `task_run_id`, `run_by` | STRING, BIGINT ×3, STRING | both | Job ids NULL for interactive runs |
+| 70 | Detail | `log_messages` | ARRAY<STRUCT<logged_at_utc: TIMESTAMP, level: STRING, function: STRING, line: INT, message: STRING>> | both | The table's log lines; for the run record, the run-level lines |
 
 ## 5. Environment decisions
 
@@ -110,6 +96,7 @@ The 24 `sync_rec` keys keep their names. "Record" says which record type fills a
 | L12 | Where version 4 runs in Dev | Option B: the same schema as version 3, `bi_test.db_jobctl` (config, timestamps and target tables). Version 3 is no longer run in Dev once `source_system` is changed for version 4 (it selects `dif_logs_catalog_schema` and reads `s3bucket_log_path`). | Owner, 2026-12-21 |
 | L13 | Deployment and test layout | Dev folder `/Workspace/Users/jshelat@hilcorp.com/dif_version4`, deploy script and test notebooks under `tests/dev_v4/`, unit tests under `tests/unit_v4/`. The version 3 tests stay as they are. | Owner, 2026-12-21 |
 | L14 | Change log for version 4 work | This file (`version4/version4_fix_plan.md`, section 7). The session-continuity and scratch-files steering files name it. | Owner, 2026-12-21 |
+| L16 | Columns and order of the log table (review 2026-12-22) | `source_object_name` and `target_object_name` dropped (duplicates of the split name columns; still logged in the messages). `data_sync_category`/`data_sync_frequency` renamed `run_data_sync_category`/`run_data_sync_frequency`; `table_data_sync_category`/`table_data_sync_frequency` kept (they differ when a run uses a pattern). New order, 70 columns: record type; source table; target table; outcome; records; duration, start and end; run totals; run and config identity; load details; de-dup details; clustering and housekeeping; post-sync SQL; job context; `log_messages` last (section 4). The Dev table is recreated in the new order and its records copied back. | Owner, 2026-12-22 |
 | L15 | De-dup scope per table (Dev run `545565439813524`: whole-table de-dup on `pra_acct_doc`, 15.4B rows, took 111 min) | New config column `saphana_source_table.dedup_scope`: `table` (whole table every run, the default for NULL) or `incremental` (only keys with a row inserted since the last successful de-dup of the table, taken from the run log table; whole table when no such record exists). Version 4 only; version 3 unchanged. No extra scheduled whole-table check. | Owner, 2026-12-22 |
 
 ## 6. Tests

@@ -12,8 +12,8 @@ import dataIngestionFramework as dif
 
 DDL = (Path(__file__).resolve().parent.parent.parent / "version4" / "tbl_dif_sync_log.sql").read_text(encoding="utf-8")
 TABLE = "dif_sync_log_test"
-RUN_INFO = {"run_id": "r1", "source_type": "saphana", "source_system": "s4p", "data_sync_category": "MISC",
-            "data_sync_frequency": "IntraDaily", "dif_config_catalog_schema": "bi_test.db_jobctl",
+RUN_INFO = {"run_id": "r1", "source_type": "saphana", "source_system": "s4p", "run_data_sync_category": "MISC",
+            "run_data_sync_frequency": "IntraDaily", "dif_config_catalog_schema": "bi_test.db_jobctl",
             "job_id": 917766495335624, "job_run_id": 463045639071341, "task_run_id": 172093064942667, "run_by": "u@x"}
 
 
@@ -59,7 +59,7 @@ def test_v4_records_append_to_a_table_created_from_the_ddl(delta_spark):
         assert (t.target_table, t.sync_status, t.records_inserted, t.dedup_rows_deleted, t.tgt_table_record_count,
                 t.vacuum_time_in_minutes, t.warnings, t.clustering_after) == \
             ("acdoca", "completed", 9889, 112, 777852, 0.0, ["w1"], "AUTO")
-        assert (t.job_run_id, t.table_data_sync_category, t.data_sync_category) == (463045639071341, "ACCT", "MISC")
+        assert (t.job_run_id, t.table_data_sync_category, t.run_data_sync_category) == (463045639071341, "ACCT", "MISC")
         assert t.log_messages[0].message == "Sync started for table: bi_test.db_jobctl.acdoca"
         assert t.log_messages[0].line == 10
         # UTC instants survive whatever the session time zone is
@@ -81,7 +81,7 @@ def test_v4_retention_deletes_only_old_records_of_the_same_parameters(delta_spar
         records = []
         for run_id, category, logged in [("old_misc", "MISC", old), ("new_misc", "MISC", now),
                                          ("old_acct", "ACCT", old), ("old_pattern", "MIS%", old)]:
-            records.append(dict(RUN_INFO, run_id=run_id, data_sync_category=category, record_type="run",
+            records.append(dict(RUN_INFO, run_id=run_id, run_data_sync_category=category, record_type="run",
                                 logged_at_utc=logged, run_status="completed"))
         assert dif.write_log_records(spark, TABLE, records) is True
         assert dif.delete_old_log_records(spark, TABLE, RUN_INFO) is True

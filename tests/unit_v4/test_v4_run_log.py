@@ -163,17 +163,33 @@ def test_4_2_ddl_matches_the_column_list():
     assert "CLUSTER BY AUTO" in ddl
 
 
+# Owner decision L16 (2026-12-22): the two object names duplicate the split name columns and are not stored
+DROPPED_KEYS = ["source_object_name", "target_object_name"]
+
+
 def test_4_2_every_v3_sync_summary_key_is_a_column():
-    assert [k for k in V3_SYNC_SUMMARY_KEYS if k not in COLUMN_NAMES] == []
+    assert [k for k in V3_SYNC_SUMMARY_KEYS if k not in COLUMN_NAMES] == DROPPED_KEYS
 
 
 def test_4_2_every_sync_rec_key_is_a_column():
-    assert [k for k in dif.init_sync_rec(_cfg()) if k not in COLUMN_NAMES] == []
+    assert [k for k in dif.init_sync_rec(_cfg()) if k not in COLUMN_NAMES] == DROPPED_KEYS
+
+
+def test_4_2_column_order_l16():
+    assert COLUMN_NAMES[:12] == ["record_type", "source_system", "source_schema", "source_table", "target_catalog",
+                                 "target_schema", "target_table", "sync_status", "run_status", "failed_step", "error",
+                                 "warnings"]
+    assert COLUMN_NAMES[12:19] == ["records_read", "records_inserted", "records_updated", "records_deleted",
+                                   "dedup_rows_deleted", "src_table_record_count", "tgt_table_record_count"]
+    assert COLUMN_NAMES[19:25] == ["table_time_in_minutes", "table_start_utc", "table_end_utc", "run_time_in_minutes",
+                                   "run_start_utc", "run_end_utc"]
+    assert COLUMN_NAMES[-1] == "log_messages"
+    assert "run_data_sync_category" in COLUMN_NAMES and "data_sync_category" not in COLUMN_NAMES
 
 
 def test_4_2_column_names_are_unique_and_required_columns_not_null():
-    assert len(COLUMN_NAMES) == len(set(COLUMN_NAMES)) == 72      # 70 + dedup_scope, dedup_since_utc (4.6)
-    assert [c[0] for c in dif.SYNC_LOG_COLUMNS if not c[2]] == ["record_type", "run_id", "logged_at_utc"]
+    assert len(COLUMN_NAMES) == len(set(COLUMN_NAMES)) == 70      # 72 after 4.6, minus the 2 object names (L16)
+    assert [c[0] for c in dif.SYNC_LOG_COLUMNS if not c[2]] == ["record_type", "logged_at_utc", "run_id"]   # L16 order
 
 
 def test_4_2_spark_schema_matches_the_column_list():
@@ -221,7 +237,7 @@ def test_4_3_coerce_log_messages_and_unknown_type():
 
 def test_4_3_build_log_row_follows_column_order():
     row = dif.build_log_row({"record_type": "table", "run_id": "r1", "records_inserted": 5, "unknown_key": 1})
-    assert len(row) == 72
+    assert len(row) == 70
     assert row[COLUMN_NAMES.index("record_type")] == "table"
     assert row[COLUMN_NAMES.index("records_inserted")] == 5
     assert row[COLUMN_NAMES.index("error")] is None
@@ -271,8 +287,8 @@ def test_4_3_no_log_file_code_left():
 
 # ---------------------------------------------------------------- records
 
-RUN_INFO = {"run_id": "r1", "source_type": "saphana", "source_system": "s4p", "data_sync_category": "MIS%",
-            "data_sync_frequency": "IntraDaily", "dif_config_catalog_schema": "c.s", "job_id": 1, "job_run_id": 2,
+RUN_INFO = {"run_id": "r1", "source_type": "saphana", "source_system": "s4p", "run_data_sync_category": "MIS%",
+            "run_data_sync_frequency": "IntraDaily", "dif_config_catalog_schema": "c.s", "job_id": 1, "job_run_id": 2,
             "task_run_id": 3, "run_by": "u@x"}
 
 
@@ -282,8 +298,10 @@ def test_4_3_table_record_has_sync_rec_config_and_run_values():
     msgs = [{"logged_at_utc": datetime.now(timezone.utc), "level": "INFO", "function": "f", "line": 1, "message": "m"}]
     rec = dif.build_table_record(_cfg(data_sync_category="MISC"), sync_rec, RUN_INFO, msgs)
     assert rec["record_type"] == "table" and rec["log_messages"] == msgs
-    assert {k: rec[k] for k in V3_SYNC_SUMMARY_KEYS} == {k: sync_rec[k] for k in V3_SYNC_SUMMARY_KEYS}
-    assert rec["data_sync_category"] == "MIS%" and rec["table_data_sync_category"] == "MISC"
+    kept = [k for k in V3_SYNC_SUMMARY_KEYS if k not in DROPPED_KEYS]
+    assert {k: rec[k] for k in kept} == {k: sync_rec[k] for k in kept}
+    assert not any(k in rec for k in DROPPED_KEYS)
+    assert rec["run_data_sync_category"] == "MIS%" and rec["table_data_sync_category"] == "MISC"
     assert (rec["sync_order"], rec["source_table"], rec["target_table"], rec["liquid_cluster_expression"],
             rec["timestamp_adjustment_minutes"]) == (100, "T1", "t1", "MANDT", 1)
     assert rec["logged_at_utc"].tzinfo is timezone.utc
@@ -329,10 +347,11 @@ def test_4_3_retention_deletes_only_this_runs_parameters():
     assert dif.delete_old_log_records(spark, "c.s.log", RUN_INFO) is True
     query, args = spark.queries[0]
     assert query == ("DELETE FROM c.s.log WHERE source_type = :source_type AND source_system = :source_system "
-                     "AND data_sync_category = :data_sync_category AND data_sync_frequency = :data_sync_frequency "
+                     "AND run_data_sync_category = :run_data_sync_category "
+                     "AND run_data_sync_frequency = :run_data_sync_frequency "
                      "AND logged_at_utc < current_timestamp() - INTERVAL 365 DAYS")
-    assert args == {"source_type": "saphana", "source_system": "s4p", "data_sync_category": "MIS%",
-                    "data_sync_frequency": "IntraDaily"}
+    assert args == {"source_type": "saphana", "source_system": "s4p", "run_data_sync_category": "MIS%",
+                    "run_data_sync_frequency": "IntraDaily"}
 
 
 def test_4_3_failed_retention_is_a_warning(caplog):
@@ -343,9 +362,9 @@ def test_4_3_failed_retention_is_a_warning(caplog):
 
 
 def test_4_3_print_run_summary(capsys):
-    dif.print_run_summary([{"target_object_name": "c.s.t1", "sync_status": "completed", "records_inserted": 5,
-                            "warnings": ["w1", "w2"]}, {"target_object_name": "c.s.t2", "sync_status": "failed",
-                                                         "error": "boom", "warnings": []}])
+    t = {"target_catalog": "c", "target_schema": "s"}
+    dif.print_run_summary([dict(t, target_table="t1", sync_status="completed", records_inserted=5, warnings=["w1", "w2"]),
+                           dict(t, target_table="t2", sync_status="failed", error="boom", warnings=[])])
     out = capsys.readouterr().out
     assert "Run summary:" in out and "c.s.t1" in out and "w1 | w2" in out and "boom" in out
     dif.print_run_summary([])
@@ -423,8 +442,8 @@ def _patch_run(monkeypatch, tables, failing=(), log_table="c.s.dif_sync_log", se
 
     def delete(spark, table, run_info, lg=None):
         events.append(("delete",))
-        deleted.append((table, {k: run_info[k] for k in ("source_type", "source_system", "data_sync_category",
-                                                          "data_sync_frequency")}))
+        deleted.append((table, {k: run_info[k] for k in ("source_type", "source_system", "run_data_sync_category",
+                                                          "run_data_sync_frequency")}))
         return True
     monkeypatch.setattr(dif, "delete_old_log_records", delete)
     return events, written, deleted
@@ -452,7 +471,7 @@ def test_4_3_one_table_record_per_table_after_housekeeping_then_the_run_record(m
     assert (run["run_status"], run["tables_total"], run["tables_failed"], run["failed_tables"], run["error"]) == \
         ("failed", 3, 1, ["c.s.t2"], "Failed tables: c.s.t2")
     assert deleted == [("c.s.dif_sync_log", {"source_type": "saphana", "source_system": "s4p",
-                                             "data_sync_category": "MISC", "data_sync_frequency": "IntraDaily"})]
+                                             "run_data_sync_category": "MISC", "run_data_sync_frequency": "IntraDaily"})]
     out = capsys.readouterr().out
     assert "Run summary:" in out and "Sync started for table: c.s.t3" in out
 
@@ -511,8 +530,8 @@ def test_4_3_invalid_parameters_are_only_reported_in_the_output(monkeypatch, cap
     assert looked_up == [] and [e for e in events if e[0] == "load"] == []
     # the config cannot be read, so no log table is known: the run record goes nowhere
     assert [(r["record_type"], r["_log_table"]) for r in written] == [("run", None)]
-    assert deleted == [(None, {"source_type": "saphana", "source_system": "s4p", "data_sync_category": "MISC'; --",
-                               "data_sync_frequency": "IntraDaily"})]
+    assert deleted == [(None, {"source_type": "saphana", "source_system": "s4p", "run_data_sync_category": "MISC'; --",
+                               "run_data_sync_frequency": "IntraDaily"})]
     assert "Invalid run parameter(s): data_sync_category" in capsys.readouterr().out
 
 

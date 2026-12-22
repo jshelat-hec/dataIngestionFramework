@@ -98,7 +98,7 @@ cfg = [r for r in real_init(spark, catalog_name, source_type, source_system, cat
 assert len(cfg) == 1, f"expected one {category} config row for {target}"
 cfg = cfg[0]
 name = f"{cfg.target_catalog}.{cfg.target_schema}.{cfg.target_table}"
-last_start = dif.get_last_dedup_start(spark, log_table, name)
+last_start = dif.get_last_dedup_start(spark, log_table, cfg.target_catalog, cfg.target_schema, cfg.target_table)
 expected_since = last_start - timedelta(minutes=dif.DEDUP_INCREMENTAL_MARGIN_MINUTES) if last_start else None
 checks["B_config_is_incremental"] = (cfg.dedup_scope or "").strip().lower() == "incremental"
 checks["B_previous_completed_sync_found"] = last_start is not None
@@ -110,8 +110,9 @@ finally:
     dif.source_system_init = real_init
 
 r = [x.asDict(recursive=True) for x in spark.sql(
-    f"SELECT * FROM {log_table} WHERE record_type = 'table' AND target_object_name = :t "
-    f"ORDER BY logged_at_utc DESC LIMIT 1", args={"t": name}).collect()][0]
+    f"SELECT * FROM {log_table} WHERE record_type = 'table' AND target_catalog = :c AND target_schema = :s "
+    f"AND target_table = :t ORDER BY logged_at_utc DESC LIMIT 1",
+    args={"c": cfg.target_catalog, "s": cfg.target_schema, "t": cfg.target_table}).collect()][0]
 since = r["dedup_since_utc"]
 since_utc = since.replace(tzinfo=timezone.utc) if since is not None and since.tzinfo is None else since
 texts = [m["message"] for m in r["log_messages"] or []]

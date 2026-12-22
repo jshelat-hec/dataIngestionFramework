@@ -70,17 +70,18 @@ def test_4_6_invalid_scope_is_a_warning_and_whole_table():
 
 def test_4_6_last_dedup_start_query_and_value():
     spark = _Spark(_micros(START))
-    assert dif.get_last_dedup_start(spark, "c.s.log", "c.s.pra_acct_doc") == START
+    assert dif.get_last_dedup_start(spark, "c.s.log", "c", "s", "pra_acct_doc") == START
     query, args = spark.queries[0]
     assert query == ("SELECT unix_micros(max(table_start_utc)) FROM c.s.log WHERE record_type = 'table' "
-                     "AND target_object_name = :target AND sync_status = 'completed'")
-    assert args == {"target": "c.s.pra_acct_doc"}
+                     "AND target_catalog = :target_catalog AND target_schema = :target_schema "
+                     "AND target_table = :target_table AND sync_status = 'completed'")
+    assert args == {"target_catalog": "c", "target_schema": "s", "target_table": "pra_acct_doc"}
 
 
 def test_4_6_last_dedup_start_none_cases():
-    assert dif.get_last_dedup_start(_Spark(_micros(START)), None, "c.s.t") is None      # no log table
-    assert dif.get_last_dedup_start(_Spark(None), "c.s.log", "c.s.t") is None          # no completed record
-    assert dif.get_last_dedup_start(_Spark(fail=True), "c.s.log", "c.s.t") is None     # read failed
+    assert dif.get_last_dedup_start(_Spark(_micros(START)), None, "c", "s", "t") is None      # no log table
+    assert dif.get_last_dedup_start(_Spark(None), "c.s.log", "c", "s", "t") is None          # no completed record
+    assert dif.get_last_dedup_start(_Spark(fail=True), "c.s.log", "c", "s", "t") is None     # read failed
 
 
 # ---------------------------------------------------------------- scope decision

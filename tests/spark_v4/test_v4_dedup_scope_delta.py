@@ -44,22 +44,22 @@ def test_v4_cutoff_is_the_latest_completed_sync_not_a_later_failed_one(delta_spa
     _create(spark)
     try:
         t1 = datetime(2026, 12, 21, 20, 51, 19, tzinfo=timezone.utc)
-        base = {"record_type": "table", "run_id": "r", "target_object_name": "c.s.pra_acct_doc"}
+        base = {"record_type": "table", "run_id": "r", "target_catalog": "c", "target_schema": "s", "target_table": "pra_acct_doc"}
         dif.write_log_records(spark, LOG_TABLE, [
             dict(base, logged_at_utc=t1, table_start_utc=t1 - timedelta(days=1), sync_status="completed"),
             dict(base, logged_at_utc=t1, table_start_utc=t1, sync_status="completed"),
             dict(base, logged_at_utc=t1, table_start_utc=t1 + timedelta(hours=3), sync_status="failed"),
             dict(base, logged_at_utc=t1, table_start_utc=t1 + timedelta(hours=5), sync_status="completed",
-                 target_object_name="c.s.other"),
+                 target_table="other"),
             dict(base, record_type="run", logged_at_utc=t1, table_start_utc=t1 + timedelta(hours=6)),
         ])
-        assert dif.get_last_dedup_start(spark, LOG_TABLE, "c.s.pra_acct_doc") == t1
+        assert dif.get_last_dedup_start(spark, LOG_TABLE, "c", "s", "pra_acct_doc") == t1
         rec = dif.init_sync_rec(type("C", (), dict(source_system="s4p", source_schema="S", source_table="T",
                                                    target_catalog="c", target_schema="s", target_table="pra_acct_doc"))())
         cfg = type("C", (), dict(target_catalog="c", target_schema="s", target_table="pra_acct_doc",
                                  dedup_scope="incremental"))()
         dif.set_dedup_scope(spark, cfg, rec, LOG_TABLE)
         assert (rec["dedup_scope"], rec["dedup_since_utc"]) == ("incremental", t1 - timedelta(minutes=60))
-        assert dif.get_last_dedup_start(spark, LOG_TABLE, "c.s.never_synced") is None
+        assert dif.get_last_dedup_start(spark, LOG_TABLE, "c", "s", "never_synced") is None
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {LOG_TABLE}")

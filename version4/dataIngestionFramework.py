@@ -1932,80 +1932,90 @@ LOG_MESSAGES_TYPE = "ARRAY<STRUCT<logged_at_utc: TIMESTAMP, level: STRING, funct
 
 # Columns of the run log table, in table order: (name, Spark SQL type, nullable). tbl_dif_sync_log.sql has the
 # same columns (checked by a unit test). "run" records fill the run columns, "table" records the table columns.
+# Order (plan L16): what was synced, the outcome, the metrics, then details, and log_messages last.
 SYNC_LOG_COLUMNS = [
+    # record type, source and target table
     ("record_type", "STRING", False),
-    ("run_id", "STRING", False),
-    ("logged_at_utc", "TIMESTAMP", False),
-    ("source_type", "STRING", True),
     ("source_system", "STRING", True),
-    ("data_sync_category", "STRING", True),
-    ("data_sync_frequency", "STRING", True),
-    ("dif_config_catalog_schema", "STRING", True),
-    ("job_id", "BIGINT", True),
-    ("job_run_id", "BIGINT", True),
-    ("task_run_id", "BIGINT", True),
-    ("run_by", "STRING", True),
-    ("error", "STRING", True),
-    ("warnings", "ARRAY<STRING>", True),
-    ("log_messages", LOG_MESSAGES_TYPE, True),
-    ("run_status", "STRING", True),
-    ("run_start_utc", "TIMESTAMP", True),
-    ("run_end_utc", "TIMESTAMP", True),
-    ("run_time_in_minutes", "DOUBLE", True),
-    ("tables_total", "INT", True),
-    ("tables_failed", "INT", True),
-    ("failed_tables", "ARRAY<STRING>", True),
-    ("sync_order", "INT", True),
-    ("table_data_sync_category", "STRING", True),
-    ("table_data_sync_frequency", "STRING", True),
     ("source_schema", "STRING", True),
     ("source_table", "STRING", True),
     ("target_catalog", "STRING", True),
     ("target_schema", "STRING", True),
     ("target_table", "STRING", True),
-    ("source_object_name", "STRING", True),
-    ("target_object_name", "STRING", True),
+    # outcome
     ("sync_status", "STRING", True),
+    ("run_status", "STRING", True),
     ("failed_step", "STRING", True),
-    ("table_created", "BOOLEAN", True),
-    ("table_start_utc", "TIMESTAMP", True),
-    ("table_end_utc", "TIMESTAMP", True),
-    ("table_time_in_minutes", "DOUBLE", True),
-    ("load_type", "STRING", True),
-    ("filter_expression", "STRING", True),
-    ("target_timestamp1", "STRING", True),
-    ("target_timestamp2", "STRING", True),
-    ("adjusted_target_timestamp1", "STRING", True),
-    ("adjusted_target_timestamp2", "STRING", True),
-    ("source_timestamp1", "STRING", True),
-    ("source_timestamp2", "STRING", True),
+    ("error", "STRING", True),
+    ("warnings", "ARRAY<STRING>", True),
+    # records
     ("records_read", "BIGINT", True),
     ("records_inserted", "BIGINT", True),
     ("records_updated", "BIGINT", True),
     ("records_deleted", "BIGINT", True),
+    ("dedup_rows_deleted", "BIGINT", True),
     ("src_table_record_count", "BIGINT", True),
     ("tgt_table_record_count", "BIGINT", True),
+    # duration, start and end
+    ("table_time_in_minutes", "DOUBLE", True),
+    ("table_start_utc", "TIMESTAMP", True),
+    ("table_end_utc", "TIMESTAMP", True),
+    ("run_time_in_minutes", "DOUBLE", True),
+    ("run_start_utc", "TIMESTAMP", True),
+    ("run_end_utc", "TIMESTAMP", True),
+    # run totals
+    ("tables_total", "INT", True),
+    ("tables_failed", "INT", True),
+    ("failed_tables", "ARRAY<STRING>", True),
+    # run and config identity
+    ("logged_at_utc", "TIMESTAMP", False),
+    ("run_id", "STRING", False),
+    ("source_type", "STRING", True),
+    ("run_data_sync_category", "STRING", True),
+    ("run_data_sync_frequency", "STRING", True),
+    ("table_data_sync_category", "STRING", True),
+    ("table_data_sync_frequency", "STRING", True),
+    ("sync_order", "INT", True),
+    # load details
+    ("load_type", "STRING", True),
+    ("table_created", "BOOLEAN", True),
+    ("filter_expression", "STRING", True),
+    ("timestamp_adjustment_minutes", "INT", True),
+    ("target_timestamp1", "STRING", True),
+    ("adjusted_target_timestamp1", "STRING", True),
+    ("target_timestamp2", "STRING", True),
+    ("adjusted_target_timestamp2", "STRING", True),
+    ("source_timestamp1", "STRING", True),
+    ("source_timestamp2", "STRING", True),
+    ("batch_size", "BIGINT", True),
+    ("batches", "INT", True),
     ("sync_start_time", "TIMESTAMP", True),
     ("sync_end_time", "TIMESTAMP", True),
     ("sync_time_in_minutes", "DOUBLE", True),
-    ("batch_size", "BIGINT", True),
-    ("batches", "INT", True),
-    ("timestamp_adjustment_minutes", "INT", True),
-    ("dedup_rows_deleted", "BIGINT", True),
+    # de-dup details
+    ("dedup_scope", "STRING", True),
+    ("dedup_since_utc", "TIMESTAMP", True),
     ("dedup_tied_keys", "BIGINT", True),
     ("dedup_time_in_minutes", "DOUBLE", True),
+    # clustering and housekeeping
     ("liquid_cluster_expression", "STRING", True),
     ("cluster_keys_changed", "BOOLEAN", True),
     ("clustering_after", "STRING", True),
     ("optimize_full", "BOOLEAN", True),
     ("optimize_time_in_minutes", "DOUBLE", True),
     ("vacuum_time_in_minutes", "DOUBLE", True),
+    # post-sync SQL
     ("post_sync_sql_time_in_minutes", "DOUBLE", True),
     ("post_sync_sql_operation", "STRING", True),
     ("post_sync_sql_rows", "BIGINT", True),
-    # item 4.6 (plan L15); last, so ALTER TABLE ... ADD COLUMNS gives an existing table the same order
-    ("dedup_scope", "STRING", True),
-    ("dedup_since_utc", "TIMESTAMP", True),
+    # job context
+    ("dif_config_catalog_schema", "STRING", True),
+    ("job_id", "BIGINT", True),
+    ("job_run_id", "BIGINT", True),
+    ("task_run_id", "BIGINT", True),
+    ("run_by", "STRING", True),
+    # detail
+    ("log_messages", LOG_MESSAGES_TYPE, True),
 ]
 
 # Records older than this are deleted at the end of each run, for the run's own parameters only (plan L10)
@@ -2286,9 +2296,11 @@ def delete_old_log_records(dif_spark: SparkSession, log_table: Optional[str], ru
     if not log_table:
         return True
     query_str = (f"DELETE FROM {log_table} WHERE source_type = :source_type AND source_system = :source_system "
-                 f"AND data_sync_category = :data_sync_category AND data_sync_frequency = :data_sync_frequency "
+                 f"AND run_data_sync_category = :run_data_sync_category "
+                 f"AND run_data_sync_frequency = :run_data_sync_frequency "
                  f"AND logged_at_utc < current_timestamp() - INTERVAL {LOG_RETENTION_DAYS} DAYS")
-    args = {k: run_info.get(k) for k in ("source_type", "source_system", "data_sync_category", "data_sync_frequency")}
+    args = {k: run_info.get(k) for k in ("source_type", "source_system", "run_data_sync_category",
+                                         "run_data_sync_frequency")}
     try:
         dif_spark.sql(query_str, args=args)
         return True
@@ -2328,15 +2340,15 @@ def get_dedup_scope(df_tbl2sync: Row, sync_rec: Optional[dict] = None, lg: Optio
     return "table"
 
 
-def get_last_dedup_start(dif_spark: SparkSession, log_table: Optional[str], target_object_name: str,
-                         lg: Optional[logging.Logger] = None) -> Optional[datetime]:
+def get_last_dedup_start(dif_spark: SparkSession, log_table: Optional[str], target_catalog: str, target_schema: str,
+                         target_table: str, lg: Optional[logging.Logger] = None) -> Optional[datetime]:
     """
     Start of the latest completed sync of a table in the run log table. A completed table record means its de-dup
     succeeded (a failed de-dup fails the table), so every row inserted before that start has been de-duplicated.
     Args:
         dif_spark (SparkSession): Active Spark session
         log_table (str): run log table, or None
-        target_object_name (str): catalog.schema.table
+        target_catalog (str), target_schema (str), target_table (str): the target table
         lg (logging.Logger): logging handle
     Returns:
         Optional[datetime]: UTC start, or None when there is no log table, no completed record, or the read failed
@@ -2344,8 +2356,10 @@ def get_last_dedup_start(dif_spark: SparkSession, log_table: Optional[str], targ
     if not log_table:
         return None
     query_str = (f"SELECT unix_micros(max(table_start_utc)) FROM {log_table} WHERE record_type = 'table' "
-                 f"AND target_object_name = :target AND sync_status = 'completed'")
-    df = exec_query(dif_spark, {}, query_str, lg, args={"target": target_object_name})
+                 f"AND target_catalog = :target_catalog AND target_schema = :target_schema "
+                 f"AND target_table = :target_table AND sync_status = 'completed'")
+    df = exec_query(dif_spark, {}, query_str, lg, args={"target_catalog": target_catalog, "target_schema": target_schema,
+                                                       "target_table": target_table})
     row = df.first() if df is not None else None
     if row is None or row[0] is None:
         return None
@@ -2369,8 +2383,9 @@ def set_dedup_scope(dif_spark: SparkSession, df_tbl2sync: Row, sync_rec: dict, l
     sync_rec["dedup_scope"], sync_rec["dedup_since_utc"] = "table", None
     if get_dedup_scope(df_tbl2sync, sync_rec, lg) != "incremental":
         return
-    target = sync_rec.get("target_object_name")
-    last_start = get_last_dedup_start(dif_spark, log_table, target, lg)
+    target = f"{df_tbl2sync.target_catalog}.{df_tbl2sync.target_schema}.{df_tbl2sync.target_table}"
+    last_start = get_last_dedup_start(dif_spark, log_table, df_tbl2sync.target_catalog, df_tbl2sync.target_schema,
+                                      df_tbl2sync.target_table, lg)
     if last_start is None:
         log_message(lg, "info", f"dedup_scope incremental for {target}: no completed sync in the run log table "
                                 f"{log_table or '(none)'}; the whole table is de-duplicated this time.")
@@ -2388,12 +2403,14 @@ def print_run_summary(records: List[dict]) -> None:
     Args:
         records (List[dict]): table records of the run
     """
-    columns = ["target_object_name", "sync_status", "load_type", "records_inserted", "dedup_rows_deleted",
+    columns = ["target_table", "sync_status", "load_type", "records_inserted", "dedup_rows_deleted",
                "tgt_table_record_count", "table_time_in_minutes", "error", "warnings"]
     if not records:
         print("Run summary: no tables were synced.")
         return
-    df = pd.DataFrame([{c: r.get(c) for c in columns} for r in records], columns=columns)
+    df = pd.DataFrame([{**{c: r.get(c) for c in columns},
+                        "target_table": ".".join(str(r.get(k)) for k in ("target_catalog", "target_schema", "target_table"))}
+                       for r in records], columns=columns)
     df["warnings"] = df["warnings"].apply(lambda w: " | ".join(w) if w else None)
     print("Run summary:")
     print(df.to_string(index=False))
@@ -2757,7 +2774,7 @@ def sync_sap_data_to_raw(dif_spark, catalog_name, source_type, source_system, da
     """
     run_start = datetime.now(timezone.utc)
     run_info = {"run_id": str(uuid.uuid4()), "source_type": source_type, "source_system": source_system,
-                "data_sync_category": data_sync_category, "data_sync_frequency": data_sync_frequency,
+                "run_data_sync_category": data_sync_category, "run_data_sync_frequency": data_sync_frequency,
                 "dif_config_catalog_schema": catalog_name,
                 "job_id": None, "job_run_id": None, "task_run_id": None, "run_by": None}
     lg, buffer = setup_logging('INFO', f"dif.{run_info['run_id']}")
