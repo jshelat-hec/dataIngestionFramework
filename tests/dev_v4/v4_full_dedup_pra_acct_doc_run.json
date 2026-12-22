@@ -1,0 +1,23 @@
+{
+  "run_name": "dif_version4 whole-table de-dup of pra_acct_doc",
+  "timeout_seconds": 21600,
+  "tasks": [
+    {
+      "task_key": "full_dedup_pra_acct_doc",
+      "existing_cluster_id": "0608-022458-88rhs0bf",
+      "notebook_task": {
+        "notebook_path": "/Workspace/Users/jshelat@hilcorp.com/dif_version4/tests/run_v4_full_dedup",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "catalog_name": "bi_test.db_jobctl",
+          "source_type": "saphana",
+          "source_system": "s4p",
+          "table": "pra_acct_doc"
+        }
+      },
+      "libraries": [
+        { "jar": "/Volumes/dev_data_ingestion_framework/config/object_repo/ngdbc.jar" }
+      ]
+    }
+  ]
+}
