@@ -13,7 +13,7 @@
         "       records_inserted, dedup_rows_deleted, tgt_table_record_count, src_table_record_count,\n",
         "       table_time_in_minutes, sync_time_in_minutes, dedup_time_in_minutes,\n",
         "       optimize_time_in_minutes, vacuum_time_in_minutes, post_sync_sql_time_in_minutes,\n",
-        "       clustering_after, optimize_full\n",
+        "       clustering_after\n",
         "FROM dif_sync_log\n",
         "WHERE record_type = 'table'\n",
         "ORDER BY logged_at_utc DESC\n"
