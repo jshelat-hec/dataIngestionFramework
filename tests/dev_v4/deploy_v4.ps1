@@ -33,7 +33,8 @@ Invoke-Dbx @("workspace", "import", "$WorkspaceRoot/sap_databricks_sync_sdk/src/
 $notebooks = @(
     @{ Local = "$repoRoot\version4\sap2databricks_raw_layer_main.py"; Remote = "$WorkspaceRoot/sap_databricks_sync_sdk/src/sap2databricks_raw_layer_main" },
     @{ Local = "$repoRoot\tests\dev_v4\test_v4_run_log.py";        Remote = "$WorkspaceRoot/tests/test_v4_run_log" },
-    @{ Local = "$repoRoot\tests\dev_v4\run_v4_sync.py";            Remote = "$WorkspaceRoot/tests/run_v4_sync" }
+    @{ Local = "$repoRoot\tests\dev_v4\run_v4_sync.py";            Remote = "$WorkspaceRoot/tests/run_v4_sync" },
+    @{ Local = "$repoRoot\tests\dev_v4\test_v4_dedup_scope.py";    Remote = "$WorkspaceRoot/tests/test_v4_dedup_scope" }
 )
 foreach ($nb in $notebooks) {
     Invoke-Dbx @("workspace", "import", $nb.Remote, "--file", $nb.Local, "--format", "SOURCE", "--language", "PYTHON", "--overwrite")

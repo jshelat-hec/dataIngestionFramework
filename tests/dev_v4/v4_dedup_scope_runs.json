@@ -1,0 +1,24 @@
+{
+  "run_name": "dif_version4 item 4.6 test (dedup_scope incremental: RELY scratch table, pra_acct_doc sync)",
+  "timeout_seconds": 21600,
+  "tasks": [
+    {
+      "task_key": "v4_dedup_scope",
+      "existing_cluster_id": "0608-022458-88rhs0bf",
+      "notebook_task": {
+        "notebook_path": "/Workspace/Users/jshelat@hilcorp.com/dif_version4/tests/test_v4_dedup_scope",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "catalog_name": "bi_test.db_jobctl",
+          "source_type": "saphana",
+          "source_system": "s4p",
+          "data_sync_category": "PRA",
+          "table": "pra_acct_doc"
+        }
+      },
+      "libraries": [
+        { "jar": "/Volumes/dev_data_ingestion_framework/config/object_repo/ngdbc.jar" }
+      ]
+    }
+  ]
+}
