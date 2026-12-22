@@ -44,7 +44,7 @@ details["context"] = context
 # ---------------------------------------------------------------- Part A: old records for the retention check
 old = datetime.now(timezone.utc) - timedelta(days=400)
 base = {"source_type": source_type, "source_system": source_system, "run_data_sync_frequency": "IntraDaily",
-        "dif_config_catalog_schema": catalog_name, "record_type": "run", "logged_at_utc": old, "run_status": "completed"}
+        "record_type": "run", "logged_at_utc": old, "run_status": "completed"}
 checks["A_old_records_written"] = dif.write_log_records(spark, log_table, [
     dict(base, run_id="zz_v4_old_misc", run_data_sync_category="MISC"),
     dict(base, run_id="zz_v4_old_other", run_data_sync_category="ZZ_V4_TEST")])
@@ -92,9 +92,10 @@ for name, r in tables.items():
         f"B_{name}_config_values": (r["sync_order"], r["table_data_sync_category"], r["source_table"],
                                     r["timestamp_adjustment_minutes"]) ==
                                    (cfg.sync_order, cfg.data_sync_category, cfg.source_table, cfg.timestamp_adjustment_minutes),
-        f"B_{name}_times": r["table_start_utc"] <= r["sync_start_time"] <= r["sync_end_time"] <= r["table_end_utc"]
+        f"B_{name}_times": r["table_start_utc"] <= r["table_end_utc"] and r["sync_time_in_minutes"] is not None
+                           and r["sync_time_in_minutes"] <= r["table_time_in_minutes"]
                            and r["optimize_time_in_minutes"] is not None and r["vacuum_time_in_minutes"] is not None
-                           and r["optimize_full"] is False and r["table_time_in_minutes"] > 0,
+                           and r["cluster_keys_changed"] is False and r["table_time_in_minutes"] > 0,
         f"B_{name}_batches": r["batches"] >= 1 and r["batch_size"] == dif.get_batch_size(cfg),
         f"B_{name}_clustering": r["clustering_after"] == expected_clustering,
         f"B_{name}_own_log_lines": bool(texts) and texts[0] == f"Sync started for table: {full}"
@@ -107,15 +108,15 @@ for name, r in tables.items():
     })
     details[f"B_{name}"] = {k: r[k] for k in ("records_inserted", "tgt_table_record_count", "table_time_in_minutes",
                                               "optimize_time_in_minutes", "vacuum_time_in_minutes", "clustering_after",
-                                              "batches", "batch_size", "sync_start_time", "table_start_utc")}
+                                              "batches", "batch_size", "sync_time_in_minutes", "table_start_utc")}
     details[f"B_{name}"]["lines"] = len(msgs)
     details[f"B_{name}"]["functions"] = sorted({m["function"] for m in msgs})
 if runs:
     run = runs[0]
     run_texts = [m["message"] for m in run["log_messages"] or []]
     checks.update({
-        "B_run_record": (run["run_status"], run["tables_total"], run["tables_failed"], run["error"]) ==
-                        ("completed", len(expected_tables), 0, None) and not run["failed_tables"],
+        "B_run_record": (run["run_status"], run["tables_total"], run["error"]) ==
+                        ("completed", len(expected_tables), None) and not run["failed_tables"],
         "B_run_ids": (run["job_id"], run["job_run_id"], run["task_run_id"]) ==
                      (context["job_id"], context["job_run_id"], context["task_run_id"]) and run["task_run_id"] is not None,
         "B_run_by": run["run_by"] is not None,
@@ -136,7 +137,7 @@ c_start = datetime.now(timezone.utc)
 with contextlib.redirect_stdout(io.StringIO()):
     c_status = dif.sync_sap_data_to_raw(spark, catalog_name, source_type, source_system, "ZZ_V4_NOSUCH", "IntraDaily")
 c_rows = [r.asDict() for r in spark.sql(
-    f"SELECT record_type, run_status, error, tables_total, tables_failed FROM {log_table} "
+    f"SELECT record_type, run_status, error, tables_total, size(failed_tables) AS tables_failed FROM {log_table} "
     f"WHERE run_data_sync_category = 'ZZ_V4_NOSUCH' AND unix_micros(logged_at_utc) >= :start",
     args={"start": micros(c_start)}).collect()]
 checks["C_returned_false"] = c_status is False

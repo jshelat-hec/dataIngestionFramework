@@ -55,7 +55,7 @@ Version 4 starts as a copy of `version3/` (code as of commit `34e5b82`, reposito
 
 ## 4. Columns of the log table
 
-70 columns in this order (L16, 2026-12-22); `SYNC_LOG_COLUMNS` in the module and `tbl_dif_sync_log.sql` are kept equal by a unit test. "Record" says which record type fills a column; the other type leaves it NULL. `sync_rec` keys keep their names, except `source_object_name` and `target_object_name`, which are not stored (L16).
+63 columns in this order (L16, 2026-12-22); `SYNC_LOG_COLUMNS` in the module and `tbl_dif_sync_log.sql` are kept equal by a unit test. "Record" says which record type fills a column; the other type leaves it NULL. `sync_rec` keys keep their names, except `source_object_name` and `target_object_name`, which are not stored (L16). `dif_config_catalog_schema` (the `catalog_name` run parameter) was dropped too: nothing read it, and the target table columns identify where a table record came from (owner, 2026-12-22). Also not stored (owner, 2026-12-22), because another column holds the same value: `optimize_full` (= `cluster_keys_changed`), `tables_failed` (= `size(failed_tables)`), `adjusted_target_timestamp1/2` (the values in `filter_expression`), `sync_start_time` and `sync_end_time` (close to `table_start_utc`/`table_end_utc`; `sync_time_in_minutes` kept). `job_id` kept.
 
 | # | Group | Column | Type | Record | Content |
 |---|---|---|---|---|---|
@@ -71,23 +71,23 @@ Version 4 starts as a copy of `version3/` (code as of commit `34e5b82`, reposito
 | 18–19 | | `src_table_record_count`, `tgt_table_record_count` | BIGINT | table | |
 | 20–22 | Duration | `table_time_in_minutes`, `table_start_utc`, `table_end_utc` | DOUBLE, TIMESTAMP | table | Whole table, from start to after housekeeping |
 | 23–25 | | `run_time_in_minutes`, `run_start_utc`, `run_end_utc` | DOUBLE, TIMESTAMP | run | |
-| 26–28 | Run totals | `tables_total`, `tables_failed`, `failed_tables` | INT, INT, ARRAY<STRING> | run | |
-| 29 | Identity | `logged_at_utc` | TIMESTAMP NOT NULL | both | When the record was written; used by the retention `DELETE` |
-| 30 | | `run_id` | STRING NOT NULL | both | Unique per call of `sync_sap_data_to_raw` |
-| 31 | | `source_type` | STRING | both | |
-| 32–33 | | `run_data_sync_category`, `run_data_sync_frequency` | STRING | both | Run parameters as passed (may be a LIKE pattern); used by the retention `DELETE` |
-| 34–35 | | `table_data_sync_category`, `table_data_sync_frequency` | STRING | table | The config row's own values |
-| 36 | | `sync_order` | INT | table | |
-| 37–39 | Load details | `load_type`, `table_created`, `filter_expression` | STRING, BOOLEAN, STRING | table | |
-| 40 | | `timestamp_adjustment_minutes` | INT | table | From the config row |
-| 41–46 | | `target_timestamp1`, `adjusted_target_timestamp1`, `target_timestamp2`, `adjusted_target_timestamp2`, `source_timestamp1`, `source_timestamp2` | STRING | table | Text because the formats differ by table |
-| 47–48 | | `batch_size`, `batches` | BIGINT, INT | table | |
-| 49–51 | | `sync_start_time`, `sync_end_time`, `sync_time_in_minutes` | TIMESTAMP, TIMESTAMP, DOUBLE | table | Read and write phase only, UTC |
-| 52–55 | De-dup details | `dedup_scope`, `dedup_since_utc`, `dedup_tied_keys`, `dedup_time_in_minutes` | STRING, TIMESTAMP, BIGINT, DOUBLE | table | L15 |
-| 56–61 | Clustering and housekeeping | `liquid_cluster_expression`, `cluster_keys_changed`, `clustering_after`, `optimize_full`, `optimize_time_in_minutes`, `vacuum_time_in_minutes` | STRING, BOOLEAN, STRING, BOOLEAN, DOUBLE, DOUBLE | table | |
-| 62–64 | Post-sync SQL | `post_sync_sql_time_in_minutes`, `post_sync_sql_operation`, `post_sync_sql_rows` | DOUBLE, STRING, BIGINT | table | |
-| 65–69 | Job context | `dif_config_catalog_schema`, `job_id`, `job_run_id`, `task_run_id`, `run_by` | STRING, BIGINT ×3, STRING | both | Job ids NULL for interactive runs |
-| 70 | Detail | `log_messages` | ARRAY<STRUCT<logged_at_utc: TIMESTAMP, level: STRING, function: STRING, line: INT, message: STRING>> | both | The table's log lines; for the run record, the run-level lines |
+| 26–27 | Run totals | `tables_total`, `failed_tables` | INT, ARRAY<STRING> | run | Failed count = `size(failed_tables)` |
+| 28 | Identity | `logged_at_utc` | TIMESTAMP NOT NULL | both | When the record was written; used by the retention `DELETE` |
+| 29 | | `run_id` | STRING NOT NULL | both | Unique per call of `sync_sap_data_to_raw` |
+| 30 | | `source_type` | STRING | both | |
+| 31–32 | | `run_data_sync_category`, `run_data_sync_frequency` | STRING | both | Run parameters as passed (may be a LIKE pattern); used by the retention `DELETE` |
+| 33–34 | | `table_data_sync_category`, `table_data_sync_frequency` | STRING | table | The config row's own values |
+| 35 | | `sync_order` | INT | table | |
+| 36–38 | Load details | `load_type`, `table_created`, `filter_expression` | STRING, BOOLEAN, STRING | table | |
+| 39 | | `timestamp_adjustment_minutes` | INT | table | From the config row |
+| 40–43 | | `target_timestamp1`, `target_timestamp2`, `source_timestamp1`, `source_timestamp2` | STRING | table | Text because the formats differ by table; the adjusted values are in `filter_expression` |
+| 44–45 | | `batch_size`, `batches` | BIGINT, INT | table | |
+| 46 | | `sync_time_in_minutes` | DOUBLE | table | Read and write phase only |
+| 47–50 | De-dup details | `dedup_scope`, `dedup_since_utc`, `dedup_tied_keys`, `dedup_time_in_minutes` | STRING, TIMESTAMP, BIGINT, DOUBLE | table | L15 |
+| 51–55 | Clustering and housekeeping | `liquid_cluster_expression`, `cluster_keys_changed`, `clustering_after`, `optimize_time_in_minutes`, `vacuum_time_in_minutes` | STRING, BOOLEAN, STRING, DOUBLE, DOUBLE | table | `cluster_keys_changed` true: OPTIMIZE FULL ran |
+| 56–58 | Post-sync SQL | `post_sync_sql_time_in_minutes`, `post_sync_sql_operation`, `post_sync_sql_rows` | DOUBLE, STRING, BIGINT | table | |
+| 59–62 | Job context | `job_id`, `job_run_id`, `task_run_id`, `run_by` | BIGINT ×3, STRING | both | Job ids NULL for interactive runs |
+| 63 | Detail | `log_messages` | ARRAY<STRUCT<logged_at_utc: TIMESTAMP, level: STRING, function: STRING, line: INT, message: STRING>> | both | The table's log lines; for the run record, the run-level lines |
 
 ## 5. Environment decisions
 

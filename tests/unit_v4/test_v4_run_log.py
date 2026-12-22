@@ -163,8 +163,11 @@ def test_4_2_ddl_matches_the_column_list():
     assert "CLUSTER BY AUTO" in ddl
 
 
-# Owner decision L16 (2026-12-22): the two object names duplicate the split name columns and are not stored
-DROPPED_KEYS = ["source_object_name", "target_object_name"]
+# Owner decisions (2026-12-22, L16): sync_rec keys that are not stored because another column holds the same value:
+# the object names (split name columns), the adjusted timestamps (in filter_expression) and the read/write phase
+# start and end (table_start_utc/table_end_utc; sync_time_in_minutes is kept)
+DROPPED_KEYS = ["source_object_name", "target_object_name", "adjusted_target_timestamp1", "adjusted_target_timestamp2",
+                "sync_start_time", "sync_end_time"]
 
 
 def test_4_2_every_v3_sync_summary_key_is_a_column():
@@ -185,10 +188,14 @@ def test_4_2_column_order_l16():
                                    "run_start_utc", "run_end_utc"]
     assert COLUMN_NAMES[-1] == "log_messages"
     assert "run_data_sync_category" in COLUMN_NAMES and "data_sync_category" not in COLUMN_NAMES
+    for gone in ("dif_config_catalog_schema", "optimize_full", "tables_failed", "adjusted_target_timestamp1",
+                 "adjusted_target_timestamp2", "sync_start_time", "sync_end_time"):
+        assert gone not in COLUMN_NAMES, gone
+    assert "job_id" in COLUMN_NAMES
 
 
 def test_4_2_column_names_are_unique_and_required_columns_not_null():
-    assert len(COLUMN_NAMES) == len(set(COLUMN_NAMES)) == 70      # 72 after 4.6, minus the 2 object names (L16)
+    assert len(COLUMN_NAMES) == len(set(COLUMN_NAMES)) == 63      # 72 after 4.6, minus 9 columns (L16)
     assert [c[0] for c in dif.SYNC_LOG_COLUMNS if not c[2]] == ["record_type", "logged_at_utc", "run_id"]   # L16 order
 
 
@@ -237,7 +244,7 @@ def test_4_3_coerce_log_messages_and_unknown_type():
 
 def test_4_3_build_log_row_follows_column_order():
     row = dif.build_log_row({"record_type": "table", "run_id": "r1", "records_inserted": 5, "unknown_key": 1})
-    assert len(row) == 70
+    assert len(row) == 63
     assert row[COLUMN_NAMES.index("record_type")] == "table"
     assert row[COLUMN_NAMES.index("records_inserted")] == 5
     assert row[COLUMN_NAMES.index("error")] is None
@@ -288,7 +295,7 @@ def test_4_3_no_log_file_code_left():
 # ---------------------------------------------------------------- records
 
 RUN_INFO = {"run_id": "r1", "source_type": "saphana", "source_system": "s4p", "run_data_sync_category": "MIS%",
-            "run_data_sync_frequency": "IntraDaily", "dif_config_catalog_schema": "c.s", "job_id": 1, "job_run_id": 2,
+            "run_data_sync_frequency": "IntraDaily", "job_id": 1, "job_run_id": 2,
             "task_run_id": 3, "run_by": "u@x"}
 
 
@@ -312,9 +319,9 @@ def test_4_3_run_record():
     start = datetime(2026, 12, 21, 18, 0, tzinfo=timezone.utc)
     rec = dif.build_run_record(RUN_INFO, "failed", start, start + timedelta(minutes=3, seconds=6), 3, ["c.s.t2"],
                                "Failed tables: c.s.t2", ["w"], [])
-    assert (rec["record_type"], rec["run_status"], rec["tables_total"], rec["tables_failed"], rec["failed_tables"],
+    assert (rec["record_type"], rec["run_status"], rec["tables_total"], rec["failed_tables"],
             rec["run_time_in_minutes"], rec["error"], rec["warnings"]) == \
-        ("run", "failed", 3, 1, ["c.s.t2"], 3.1, "Failed tables: c.s.t2", ["w"])
+        ("run", "failed", 3, ["c.s.t2"], 3.1, "Failed tables: c.s.t2", ["w"])
     assert set(rec) <= set(COLUMN_NAMES)
 
 
@@ -397,7 +404,7 @@ def test_4_3_housekeeping_records_times_and_full_flag():
                           target_table_exists_query="select 1 from x where t = '{target_table}'")
     sync_rec = {"cluster_keys_changed": True}
     assert dif.vacuum_and_optimize(spark, tbl, None, sync_rec) is True
-    assert sync_rec["optimize_full"] is True
+    assert "optimize_full" not in sync_rec       # equalled cluster_keys_changed; not recorded
     assert isinstance(sync_rec["optimize_time_in_minutes"], float) and isinstance(sync_rec["vacuum_time_in_minutes"], float)
     assert [q for q, _ in spark.queries if q.startswith(("OPTIMIZE", "VACUUM"))] == ["OPTIMIZE c.s.t1 FULL", "VACUUM c.s.t1"]
 
@@ -468,8 +475,8 @@ def test_4_3_one_table_record_per_table_after_housekeeping_then_the_run_record(m
     assert not any("t1" in m["message"] or "t3" in m["message"] for m in t2["log_messages"])
     run_lines = [m["message"] for m in run["log_messages"]]
     assert any(l.startswith("Data sync started") for l in run_lines) and not any("loading" in l for l in run_lines)
-    assert (run["run_status"], run["tables_total"], run["tables_failed"], run["failed_tables"], run["error"]) == \
-        ("failed", 3, 1, ["c.s.t2"], "Failed tables: c.s.t2")
+    assert (run["run_status"], run["tables_total"], run["failed_tables"], run["error"]) == \
+        ("failed", 3, ["c.s.t2"], "Failed tables: c.s.t2")
     assert deleted == [("c.s.dif_sync_log", {"source_type": "saphana", "source_system": "s4p",
                                              "run_data_sync_category": "MISC", "run_data_sync_frequency": "IntraDaily"})]
     out = capsys.readouterr().out
@@ -479,7 +486,7 @@ def test_4_3_one_table_record_per_table_after_housekeeping_then_the_run_record(m
 def test_4_3_completed_run(monkeypatch):
     events, written, _ = _patch_run(monkeypatch, [_cfg("t1")])
     assert dif.sync_sap_data_to_raw(None, "c.s", "saphana", "s4p", "MISC", "IntraDaily") is True
-    assert (written[-1]["run_status"], written[-1]["error"], written[-1]["tables_failed"]) == ("completed", None, 0)
+    assert (written[-1]["run_status"], written[-1]["error"], written[-1]["failed_tables"]) == ("completed", None, [])
 
 
 def test_4_3_housekeeping_failure_is_a_table_warning(monkeypatch):

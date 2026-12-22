@@ -55,7 +55,6 @@ def init_sync_rec(df_tbl2sync: Row) -> dict:
             "batches": 0,                   # LIMIT/OFFSET pages read
             "dedup_time_in_minutes": None,
             "clustering_after": None,       # "AUTO" or the key list after housekeeping
-            "optimize_full": None,
             "optimize_time_in_minutes": None,
             "vacuum_time_in_minutes": None,
             "post_sync_sql_time_in_minutes": None,
@@ -1965,7 +1964,6 @@ SYNC_LOG_COLUMNS = [
     ("run_end_utc", "TIMESTAMP", True),
     # run totals
     ("tables_total", "INT", True),
-    ("tables_failed", "INT", True),
     ("failed_tables", "ARRAY<STRING>", True),
     # run and config identity
     ("logged_at_utc", "TIMESTAMP", False),
@@ -1982,15 +1980,11 @@ SYNC_LOG_COLUMNS = [
     ("filter_expression", "STRING", True),
     ("timestamp_adjustment_minutes", "INT", True),
     ("target_timestamp1", "STRING", True),
-    ("adjusted_target_timestamp1", "STRING", True),
     ("target_timestamp2", "STRING", True),
-    ("adjusted_target_timestamp2", "STRING", True),
     ("source_timestamp1", "STRING", True),
     ("source_timestamp2", "STRING", True),
     ("batch_size", "BIGINT", True),
     ("batches", "INT", True),
-    ("sync_start_time", "TIMESTAMP", True),
-    ("sync_end_time", "TIMESTAMP", True),
     ("sync_time_in_minutes", "DOUBLE", True),
     # de-dup details
     ("dedup_scope", "STRING", True),
@@ -2001,7 +1995,6 @@ SYNC_LOG_COLUMNS = [
     ("liquid_cluster_expression", "STRING", True),
     ("cluster_keys_changed", "BOOLEAN", True),
     ("clustering_after", "STRING", True),
-    ("optimize_full", "BOOLEAN", True),
     ("optimize_time_in_minutes", "DOUBLE", True),
     ("vacuum_time_in_minutes", "DOUBLE", True),
     # post-sync SQL
@@ -2009,7 +2002,6 @@ SYNC_LOG_COLUMNS = [
     ("post_sync_sql_operation", "STRING", True),
     ("post_sync_sql_rows", "BIGINT", True),
     # job context
-    ("dif_config_catalog_schema", "STRING", True),
     ("job_id", "BIGINT", True),
     ("job_run_id", "BIGINT", True),
     ("task_run_id", "BIGINT", True),
@@ -2250,7 +2242,7 @@ def build_run_record(run_info: dict, run_status: str, run_start: datetime, run_e
         "record_type": "run", "logged_at_utc": datetime.now(timezone.utc), "run_status": run_status,
         "run_start_utc": run_start, "run_end_utc": run_end,
         "run_time_in_minutes": round((run_end - run_start).total_seconds() / 60, 2),
-        "tables_total": tables_total, "tables_failed": len(failed_tables), "failed_tables": list(failed_tables),
+        "tables_total": tables_total, "failed_tables": list(failed_tables),
         "error": error, "warnings": list(warnings), "log_messages": messages,
     })
     return record
@@ -2534,8 +2526,6 @@ def vacuum_and_optimize(dif_spark, df_tbl2sync: Row, lg: logging.Logger = None, 
         return True
 
     full = " FULL" if keys_changed else ""
-    if sync_rec is not None:
-        sync_rec["optimize_full"] = keys_changed
     if keys_changed:
         log_message(lg, "info", f"Cluster keys of {target_table_name} changed in this sync: running OPTIMIZE FULL")
     all_ok &= run_step("OPTIMIZE", f"OPTIMIZE {target_table_name}{full}", "optimize_time_in_minutes")
@@ -2775,7 +2765,6 @@ def sync_sap_data_to_raw(dif_spark, catalog_name, source_type, source_system, da
     run_start = datetime.now(timezone.utc)
     run_info = {"run_id": str(uuid.uuid4()), "source_type": source_type, "source_system": source_system,
                 "run_data_sync_category": data_sync_category, "run_data_sync_frequency": data_sync_frequency,
-                "dif_config_catalog_schema": catalog_name,
                 "job_id": None, "job_run_id": None, "task_run_id": None, "run_by": None}
     lg, buffer = setup_logging('INFO', f"dif.{run_info['run_id']}")
     function_name = inspect.currentframe().f_code.co_name

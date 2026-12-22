@@ -13,7 +13,7 @@ import dataIngestionFramework as dif
 DDL = (Path(__file__).resolve().parent.parent.parent / "version4" / "tbl_dif_sync_log.sql").read_text(encoding="utf-8")
 TABLE = "dif_sync_log_test"
 RUN_INFO = {"run_id": "r1", "source_type": "saphana", "source_system": "s4p", "run_data_sync_category": "MISC",
-            "run_data_sync_frequency": "IntraDaily", "dif_config_catalog_schema": "bi_test.db_jobctl",
+            "run_data_sync_frequency": "IntraDaily",
             "job_id": 917766495335624, "job_run_id": 463045639071341, "task_run_id": 172093064942667, "run_by": "u@x"}
 
 
@@ -37,7 +37,7 @@ def _table_record():
                     records_inserted=9889, src_table_record_count=2708772088, tgt_table_record_count=777852,
                     sync_start_time=(start + timedelta(seconds=40)).isoformat(),
                     sync_end_time=(start + timedelta(seconds=51)).isoformat(), sync_time_in_minutes=0.18,
-                    dedup_rows_deleted=112, dedup_time_in_minutes=0.11, optimize_full=False,
+                    dedup_rows_deleted=112, dedup_time_in_minutes=0.11,
                     optimize_time_in_minutes=0.26, vacuum_time_in_minutes=0, batch_size=1000000, batches=1,
                     sync_status="completed", table_start_utc=start, table_end_utc=start + timedelta(minutes=2),
                     table_time_in_minutes=2.0, clustering_after="AUTO", warnings=["w1"])
@@ -66,8 +66,8 @@ def test_v4_records_append_to_a_table_created_from_the_ddl(delta_spark):
         utc = spark.sql(f"SELECT date_format(to_utc_timestamp(table_start_utc, current_timezone()), "
                         f"'yyyy-MM-dd HH:mm:ss') FROM {TABLE} WHERE record_type = 'table'").first()[0]
         assert utc == "2026-12-21 18:19:35"
-        assert (r.run_status, r.tables_total, r.tables_failed, r.run_time_in_minutes, r.target_table) == \
-            ("completed", 1, 0, 2.37, None)
+        assert (r.run_status, r.tables_total, r.failed_tables, r.run_time_in_minutes, r.target_table) == \
+            ("completed", 1, [], 2.37, None)
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {TABLE}")
 

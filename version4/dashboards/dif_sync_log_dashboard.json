@@ -26,7 +26,7 @@
         "SELECT run_id, job_id, job_run_id, logged_at_utc,\n",
         "       run_data_sync_category AS run_category, run_data_sync_frequency AS run_frequency,\n",
         "       run_status, CASE WHEN run_status = 'failed' THEN 1 ELSE 0 END AS failed_flag,\n",
-        "       tables_total, tables_failed, run_time_in_minutes, run_start_utc, run_end_utc, error, run_by\n",
+        "       tables_total, coalesce(size(failed_tables), 0) AS tables_failed, run_time_in_minutes, run_start_utc, run_end_utc, error, run_by\n",
         "FROM dif_sync_log\n",
         "WHERE record_type = 'run'\n",
         "ORDER BY logged_at_utc DESC\n"
