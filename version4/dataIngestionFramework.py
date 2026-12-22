@@ -2591,6 +2591,9 @@ def build_dedup_queries(target_table_name: str, dup_view_name: str, pk_column_na
             ts_column is at or after this instant (UTC microseconds) are checked; every row of such a key is
             ranked, so the key's older copies are found wherever they are. None checks the whole table.
             The filter is an EXISTS on the key, not GROUP BY/DISTINCT, so the RELY key does not rewrite it.
+            The cutoff is compared with the bare column (ts_column >= timestamp_micros(N)), not unix_micros(ts_column),
+            so Delta can skip files by the column's min/max statistics (Dev run 554047469043594: the function form
+            scanned and shuffled all 15.4B rows of pra_acct_doc).
     Returns:
         dict: "view", "stats" and "merge" SQL statements
     """
@@ -2606,7 +2609,7 @@ def build_dedup_queries(target_table_name: str, dup_view_name: str, pk_column_na
         keys_filter = f"""
             WHERE EXISTS (
                 SELECT 1 FROM {target_table_name} AS new
-                WHERE unix_micros(new.{ts_column}) >= {int(since_utc_micros)}
+                WHERE new.{ts_column} >= timestamp_micros({int(since_utc_micros)})
                   AND {join("tgt", "new")}
             )"""
     # every row with its rank in its key (newest first) and the key's newest timestamp

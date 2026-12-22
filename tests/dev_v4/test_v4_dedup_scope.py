@@ -136,7 +136,7 @@ if since_utc is not None:
     join = " AND ".join(f"t.`{c}` = n.`{c}`" for c in pk)
     # grouped by an expression of the key, which the RELY key does not rewrite (fix plan 2.6)
     older = spark.sql(f"""SELECT count(*) FROM (SELECT {key_expr} AS k FROM {name} t
-        WHERE EXISTS (SELECT 1 FROM {name} n WHERE unix_micros(n.zdtim_created_utc) >= {micros} AND {join})
+        WHERE EXISTS (SELECT 1 FROM {name} n WHERE n.zdtim_created_utc >= timestamp_micros({micros}) AND {join})
         GROUP BY {key_expr} HAVING count(*) > 1 AND min(t.zdtim_created_utc) < max(t.zdtim_created_utc))""").first()[0]
     checks["B_no_older_copies_for_keys_since_cutoff"] = older == 0
     details["B_keys_with_older_copies"] = older

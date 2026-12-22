@@ -132,11 +132,12 @@ def test_4_6_whole_table_queries_unchanged():
 
 def test_4_6_incremental_filter_on_the_key_in_view_and_stats():
     q = dif.build_dedup_queries("c.s.t", "v", PK, TS, 1797884479000000)
-    expected = ("WHERE EXISTS ( SELECT 1 FROM c.s.t AS new WHERE unix_micros(new.`zdtim_created_utc`) >= 1797884479000000 "
+    expected = ("WHERE EXISTS ( SELECT 1 FROM c.s.t AS new WHERE new.`zdtim_created_utc` >= timestamp_micros(1797884479000000) "
                 "AND tgt.`MANDT` = new.`MANDT` AND tgt.`/PRA/DOC_NO` = new.`/PRA/DOC_NO` )")
     for name in ("view", "stats"):
         assert expected in " ".join(q[name].split()), name
     assert "EXISTS" not in q["merge"]                                    # MERGE uses the (filtered) view
+    assert "unix_micros(" not in q["view"]                               # bare column: Delta can skip files
     for name in ("view", "stats"):                                       # RELY key: never GROUP BY/DISTINCT (D9)
         text = q[name].upper()
         assert "GROUP BY" not in text and "DISTINCT" not in text
