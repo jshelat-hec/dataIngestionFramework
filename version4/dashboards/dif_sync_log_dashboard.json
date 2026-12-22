@@ -1,0 +1,1130 @@
+{
+  "datasets": [
+    {
+      "name": "ds_tables",
+      "displayName": "Table syncs",
+      "queryLines": [
+        "SELECT run_id, job_run_id, logged_at_utc,\n",
+        "       data_sync_category AS run_category, data_sync_frequency AS run_frequency,\n",
+        "       table_data_sync_category AS table_category, target_table, target_object_name,\n",
+        "       sync_status, CASE WHEN sync_status = 'failed' THEN 1 ELSE 0 END AS failed_flag,\n",
+        "       failed_step, error, coalesce(size(warnings), 0) AS warning_count, array_join(warnings, ' | ') AS warnings_text,\n",
+        "       load_type, coalesce(dedup_scope, 'table') AS dedup_scope, batches,\n",
+        "       records_inserted, dedup_rows_deleted, tgt_table_record_count, src_table_record_count,\n",
+        "       table_time_in_minutes, sync_time_in_minutes, dedup_time_in_minutes,\n",
+        "       optimize_time_in_minutes, vacuum_time_in_minutes, post_sync_sql_time_in_minutes,\n",
+        "       clustering_after, optimize_full\n",
+        "FROM dif_sync_log\n",
+        "WHERE record_type = 'table'\n",
+        "ORDER BY logged_at_utc DESC\n"
+      ]
+    },
+    {
+      "name": "ds_runs",
+      "displayName": "Runs",
+      "queryLines": [
+        "SELECT run_id, job_id, job_run_id, logged_at_utc,\n",
+        "       data_sync_category AS run_category, data_sync_frequency AS run_frequency,\n",
+        "       run_status, CASE WHEN run_status = 'failed' THEN 1 ELSE 0 END AS failed_flag,\n",
+        "       tables_total, tables_failed, run_time_in_minutes, run_start_utc, run_end_utc, error, run_by\n",
+        "FROM dif_sync_log\n",
+        "WHERE record_type = 'run'\n",
+        "ORDER BY logged_at_utc DESC\n"
+      ]
+    },
+    {
+      "name": "ds_phases",
+      "displayName": "Time by phase",
+      "queryLines": [
+        "SELECT logged_at_utc, run_category, table_category, target_table, phase, minutes\n",
+        "FROM (\n",
+        "  SELECT logged_at_utc, data_sync_category AS run_category, table_data_sync_category AS table_category, target_table,\n",
+        "         coalesce(sync_time_in_minutes, 0) AS load_m, coalesce(dedup_time_in_minutes, 0) AS dedup_m,\n",
+        "         coalesce(optimize_time_in_minutes, 0) AS optimize_m, coalesce(vacuum_time_in_minutes, 0) AS vacuum_m,\n",
+        "         coalesce(post_sync_sql_time_in_minutes, 0) AS post_m, coalesce(table_time_in_minutes, 0) AS total_m\n",
+        "  FROM dif_sync_log\n",
+        "  WHERE record_type = 'table'\n",
+        ")\n",
+        "LATERAL VIEW stack(6, '1 Load', load_m, '2 De-dup', dedup_m, '3 OPTIMIZE', optimize_m, '4 VACUUM', vacuum_m,\n",
+        "                      '5 Post-sync SQL', post_m,\n",
+        "                      '6 Other', greatest(total_m - load_m - dedup_m - optimize_m - vacuum_m - post_m, 0)) p AS phase, minutes\n",
+        "ORDER BY target_table, phase\n"
+      ]
+    }
+  ],
+  "pages": [
+    {
+      "name": "overview",
+      "displayName": "Overview",
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layoutVersion": "GRID_V1",
+      "layout": [
+        {
+          "widget": {
+            "name": "header",
+            "multilineTextboxSpec": {
+              "lines": [
+                "## DIF run log (version 4)\n",
+                "\n",
+                "Runs and table syncs of the data ingestion framework from the run log table `dif_sync_log`: failures, rows loaded, older copies removed by de-dup, and where each table's time goes. Filter by date, run category or table on the Filters page."
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 12,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-runs",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_runs",
+                  "fields": [
+                    {
+                      "name": "count(run_id)",
+                      "expression": "COUNT(`run_id`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "count(run_id)",
+                  "displayName": "Runs"
+                }
+              },
+              "frame": {
+                "title": "Runs",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-failed-runs",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_runs",
+                  "fields": [
+                    {
+                      "name": "sum(failed_flag)",
+                      "expression": "SUM(`failed_flag`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(failed_flag)",
+                  "displayName": "Failed runs"
+                }
+              },
+              "frame": {
+                "title": "Failed runs",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-failed-tables",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_tables",
+                  "fields": [
+                    {
+                      "name": "sum(failed_flag)",
+                      "expression": "SUM(`failed_flag`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(failed_flag)",
+                  "displayName": "Failed table syncs"
+                }
+              },
+              "frame": {
+                "title": "Failed table syncs",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-rows",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_tables",
+                  "fields": [
+                    {
+                      "name": "sum(records_inserted)",
+                      "expression": "SUM(`records_inserted`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(records_inserted)",
+                  "displayName": "Rows inserted",
+                  "format": {
+                    "type": "number",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "title": "Rows inserted",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 9,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "time-by-phase",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_phases",
+                  "fields": [
+                    {
+                      "name": "target_table",
+                      "expression": "`target_table`"
+                    },
+                    {
+                      "name": "phase",
+                      "expression": "`phase`"
+                    },
+                    {
+                      "name": "sum(minutes)",
+                      "expression": "SUM(`minutes`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "sum(minutes)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Minutes",
+                  "format": {
+                    "type": "number",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                },
+                "y": {
+                  "fieldName": "target_table",
+                  "scale": {
+                    "type": "categorical",
+                    "sort": {
+                      "by": "value"
+                    }
+                  },
+                  "displayName": "Table"
+                },
+                "color": {
+                  "fieldName": "phase",
+                  "scale": {
+                    "type": "categorical",
+                    "mappings": [
+                      {
+                        "value": "1 Load",
+                        "color": "#4E79A7"
+                      },
+                      {
+                        "value": "2 De-dup",
+                        "color": "#E15759"
+                      },
+                      {
+                        "value": "3 OPTIMIZE",
+                        "color": "#F28E2C"
+                      },
+                      {
+                        "value": "4 VACUUM",
+                        "color": "#76B7B2"
+                      },
+                      {
+                        "value": "5 Post-sync SQL",
+                        "color": "#59A14F"
+                      },
+                      {
+                        "value": "6 Other",
+                        "color": "#BAB0AC"
+                      }
+                    ]
+                  },
+                  "displayName": "Phase"
+                }
+              },
+              "frame": {
+                "title": "Where the time goes (minutes, all syncs in the filter)",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 5,
+            "width": 7,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "rows-by-table",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_tables",
+                  "fields": [
+                    {
+                      "name": "target_table",
+                      "expression": "`target_table`"
+                    },
+                    {
+                      "name": "sum(records_inserted)",
+                      "expression": "SUM(`records_inserted`)"
+                    },
+                    {
+                      "name": "sum(dedup_rows_deleted)",
+                      "expression": "SUM(`dedup_rows_deleted`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "format": {
+                    "type": "number",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  },
+                  "fields": [
+                    {
+                      "fieldName": "sum(records_inserted)",
+                      "displayName": "Rows inserted"
+                    },
+                    {
+                      "fieldName": "sum(dedup_rows_deleted)",
+                      "displayName": "Older copies removed"
+                    }
+                  ]
+                },
+                "y": {
+                  "fieldName": "target_table",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Table"
+                }
+              },
+              "mark": {
+                "layout": "group"
+              },
+              "frame": {
+                "title": "Rows inserted and older copies removed",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 7,
+            "y": 5,
+            "width": 5,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "minutes-per-day",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_tables",
+                  "fields": [
+                    {
+                      "name": "daily(logged_at_utc)",
+                      "expression": "DATE_TRUNC(\"DAY\", `logged_at_utc`)"
+                    },
+                    {
+                      "name": "target_table",
+                      "expression": "`target_table`"
+                    },
+                    {
+                      "name": "sum(table_time_in_minutes)",
+                      "expression": "SUM(`table_time_in_minutes`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "daily(logged_at_utc)",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Day (UTC)"
+                },
+                "y": {
+                  "fieldName": "sum(table_time_in_minutes)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Minutes",
+                  "format": {
+                    "type": "number",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                },
+                "color": {
+                  "fieldName": "target_table",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Table"
+                }
+              },
+              "frame": {
+                "title": "Sync minutes per day by table",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 11,
+            "width": 12,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "table-syncs",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_tables",
+                  "fields": [
+                    {
+                      "name": "logged_at_utc",
+                      "expression": "`logged_at_utc`"
+                    },
+                    {
+                      "name": "target_table",
+                      "expression": "`target_table`"
+                    },
+                    {
+                      "name": "sync_status",
+                      "expression": "`sync_status`"
+                    },
+                    {
+                      "name": "load_type",
+                      "expression": "`load_type`"
+                    },
+                    {
+                      "name": "dedup_scope",
+                      "expression": "`dedup_scope`"
+                    },
+                    {
+                      "name": "records_inserted",
+                      "expression": "`records_inserted`"
+                    },
+                    {
+                      "name": "dedup_rows_deleted",
+                      "expression": "`dedup_rows_deleted`"
+                    },
+                    {
+                      "name": "tgt_table_record_count",
+                      "expression": "`tgt_table_record_count`"
+                    },
+                    {
+                      "name": "batches",
+                      "expression": "`batches`"
+                    },
+                    {
+                      "name": "table_time_in_minutes",
+                      "expression": "`table_time_in_minutes`"
+                    },
+                    {
+                      "name": "dedup_time_in_minutes",
+                      "expression": "`dedup_time_in_minutes`"
+                    },
+                    {
+                      "name": "clustering_after",
+                      "expression": "`clustering_after`"
+                    },
+                    {
+                      "name": "warning_count",
+                      "expression": "`warning_count`"
+                    },
+                    {
+                      "name": "failed_step",
+                      "expression": "`failed_step`"
+                    },
+                    {
+                      "name": "error",
+                      "expression": "`error`"
+                    },
+                    {
+                      "name": "warnings_text",
+                      "expression": "`warnings_text`"
+                    },
+                    {
+                      "name": "job_run_id",
+                      "expression": "`job_run_id`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "logged_at_utc",
+                    "displayName": "Logged (UTC)"
+                  },
+                  {
+                    "fieldName": "target_table",
+                    "displayName": "Table"
+                  },
+                  {
+                    "fieldName": "sync_status",
+                    "displayName": "Status",
+                    "style": {
+                      "type": "basic",
+                      "rules": [
+                        {
+                          "condition": {
+                            "operand": {
+                              "type": "data-value",
+                              "value": "failed"
+                            },
+                            "operator": "="
+                          },
+                          "backgroundColor": {
+                            "hex": "#FF7E5C"
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "fieldName": "load_type",
+                    "displayName": "Load"
+                  },
+                  {
+                    "fieldName": "dedup_scope",
+                    "displayName": "De-dup scope"
+                  },
+                  {
+                    "fieldName": "records_inserted",
+                    "displayName": "Inserted",
+                    "format": {
+                      "type": "number",
+                      "abbreviation": "compact",
+                      "decimalPlaces": {
+                        "type": "max",
+                        "places": 1
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "dedup_rows_deleted",
+                    "displayName": "Older copies removed",
+                    "format": {
+                      "type": "number",
+                      "abbreviation": "compact",
+                      "decimalPlaces": {
+                        "type": "max",
+                        "places": 1
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "tgt_table_record_count",
+                    "displayName": "Rows after",
+                    "format": {
+                      "type": "number",
+                      "abbreviation": "compact",
+                      "decimalPlaces": {
+                        "type": "max",
+                        "places": 1
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "batches",
+                    "displayName": "Batches"
+                  },
+                  {
+                    "fieldName": "table_time_in_minutes",
+                    "displayName": "Table min",
+                    "format": {
+                      "type": "number",
+                      "decimalPlaces": {
+                        "type": "max",
+                        "places": 1
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "dedup_time_in_minutes",
+                    "displayName": "De-dup min",
+                    "format": {
+                      "type": "number",
+                      "decimalPlaces": {
+                        "type": "max",
+                        "places": 1
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "clustering_after",
+                    "displayName": "Clustering"
+                  },
+                  {
+                    "fieldName": "warning_count",
+                    "displayName": "Warnings"
+                  },
+                  {
+                    "fieldName": "failed_step",
+                    "displayName": "Failed step"
+                  },
+                  {
+                    "fieldName": "error",
+                    "displayName": "Error"
+                  },
+                  {
+                    "fieldName": "warnings_text",
+                    "displayName": "Warning text"
+                  },
+                  {
+                    "fieldName": "job_run_id",
+                    "displayName": "Job run"
+                  }
+                ]
+              },
+              "frame": {
+                "title": "Table syncs (newest first)",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 16,
+            "width": 12,
+            "height": 8
+          }
+        },
+        {
+          "widget": {
+            "name": "runs",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_runs",
+                  "fields": [
+                    {
+                      "name": "run_start_utc",
+                      "expression": "`run_start_utc`"
+                    },
+                    {
+                      "name": "run_category",
+                      "expression": "`run_category`"
+                    },
+                    {
+                      "name": "run_frequency",
+                      "expression": "`run_frequency`"
+                    },
+                    {
+                      "name": "run_status",
+                      "expression": "`run_status`"
+                    },
+                    {
+                      "name": "tables_total",
+                      "expression": "`tables_total`"
+                    },
+                    {
+                      "name": "tables_failed",
+                      "expression": "`tables_failed`"
+                    },
+                    {
+                      "name": "run_time_in_minutes",
+                      "expression": "`run_time_in_minutes`"
+                    },
+                    {
+                      "name": "error",
+                      "expression": "`error`"
+                    },
+                    {
+                      "name": "job_run_id",
+                      "expression": "`job_run_id`"
+                    },
+                    {
+                      "name": "run_by",
+                      "expression": "`run_by`"
+                    },
+                    {
+                      "name": "run_id",
+                      "expression": "`run_id`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "run_start_utc",
+                    "displayName": "Started (UTC)"
+                  },
+                  {
+                    "fieldName": "run_category",
+                    "displayName": "Category"
+                  },
+                  {
+                    "fieldName": "run_frequency",
+                    "displayName": "Frequency"
+                  },
+                  {
+                    "fieldName": "run_status",
+                    "displayName": "Status",
+                    "style": {
+                      "type": "basic",
+                      "rules": [
+                        {
+                          "condition": {
+                            "operand": {
+                              "type": "data-value",
+                              "value": "failed"
+                            },
+                            "operator": "="
+                          },
+                          "backgroundColor": {
+                            "hex": "#FF7E5C"
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "fieldName": "tables_total",
+                    "displayName": "Tables"
+                  },
+                  {
+                    "fieldName": "tables_failed",
+                    "displayName": "Failed"
+                  },
+                  {
+                    "fieldName": "run_time_in_minutes",
+                    "displayName": "Minutes",
+                    "format": {
+                      "type": "number",
+                      "decimalPlaces": {
+                        "type": "max",
+                        "places": 1
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "error",
+                    "displayName": "Error"
+                  },
+                  {
+                    "fieldName": "job_run_id",
+                    "displayName": "Job run"
+                  },
+                  {
+                    "fieldName": "run_by",
+                    "displayName": "Run by"
+                  },
+                  {
+                    "fieldName": "run_id",
+                    "displayName": "Run id"
+                  }
+                ]
+              },
+              "frame": {
+                "title": "Runs (newest first)",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 24,
+            "width": 12,
+            "height": 6
+          }
+        }
+      ]
+    },
+    {
+      "name": "filters",
+      "displayName": "Filters",
+      "pageType": "PAGE_TYPE_GLOBAL_FILTERS",
+      "layoutVersion": "GRID_V1",
+      "layout": [
+        {
+          "widget": {
+            "name": "filter-date",
+            "queries": [
+              {
+                "name": "filter-date_ds_tables",
+                "query": {
+                  "datasetName": "ds_tables",
+                  "fields": [
+                    {
+                      "name": "logged_at_utc",
+                      "expression": "`logged_at_utc`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "filter-date_ds_runs",
+                "query": {
+                  "datasetName": "ds_runs",
+                  "fields": [
+                    {
+                      "name": "logged_at_utc",
+                      "expression": "`logged_at_utc`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "filter-date_ds_phases",
+                "query": {
+                  "datasetName": "ds_phases",
+                  "fields": [
+                    {
+                      "name": "logged_at_utc",
+                      "expression": "`logged_at_utc`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-date-range-picker",
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "logged_at_utc",
+                    "displayName": "Logged (UTC)",
+                    "queryName": "filter-date_ds_tables"
+                  },
+                  {
+                    "fieldName": "logged_at_utc",
+                    "displayName": "Logged (UTC)",
+                    "queryName": "filter-date_ds_runs"
+                  },
+                  {
+                    "fieldName": "logged_at_utc",
+                    "displayName": "Logged (UTC)",
+                    "queryName": "filter-date_ds_phases"
+                  }
+                ]
+              },
+              "frame": {
+                "title": "Logged (UTC)",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 4,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "filter-run-category",
+            "queries": [
+              {
+                "name": "filter-run-category_ds_tables",
+                "query": {
+                  "datasetName": "ds_tables",
+                  "fields": [
+                    {
+                      "name": "run_category",
+                      "expression": "`run_category`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "filter-run-category_ds_runs",
+                "query": {
+                  "datasetName": "ds_runs",
+                  "fields": [
+                    {
+                      "name": "run_category",
+                      "expression": "`run_category`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "filter-run-category_ds_phases",
+                "query": {
+                  "datasetName": "ds_phases",
+                  "fields": [
+                    {
+                      "name": "run_category",
+                      "expression": "`run_category`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-multi-select",
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "run_category",
+                    "displayName": "Run category",
+                    "queryName": "filter-run-category_ds_tables"
+                  },
+                  {
+                    "fieldName": "run_category",
+                    "displayName": "Run category",
+                    "queryName": "filter-run-category_ds_runs"
+                  },
+                  {
+                    "fieldName": "run_category",
+                    "displayName": "Run category",
+                    "queryName": "filter-run-category_ds_phases"
+                  }
+                ]
+              },
+              "frame": {
+                "title": "Run category",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 0,
+            "width": 4,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "filter-table",
+            "queries": [
+              {
+                "name": "filter-table_ds_tables",
+                "query": {
+                  "datasetName": "ds_tables",
+                  "fields": [
+                    {
+                      "name": "target_table",
+                      "expression": "`target_table`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "filter-table_ds_phases",
+                "query": {
+                  "datasetName": "ds_phases",
+                  "fields": [
+                    {
+                      "name": "target_table",
+                      "expression": "`target_table`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-multi-select",
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "target_table",
+                    "displayName": "Table",
+                    "queryName": "filter-table_ds_tables"
+                  },
+                  {
+                    "fieldName": "target_table",
+                    "displayName": "Table",
+                    "queryName": "filter-table_ds_phases"
+                  }
+                ]
+              },
+              "frame": {
+                "title": "Table",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 8,
+            "y": 0,
+            "width": 4,
+            "height": 2
+          }
+        }
+      ]
+    }
+  ],
+  "uiSettings": {
+    "theme": {
+      "canvasBackgroundColor": {
+        "light": "#FCFCFC",
+        "dark": "#1F272D"
+      },
+      "widgetBackgroundColor": {
+        "light": "#FFFFFF",
+        "dark": "#11171C"
+      },
+      "fontColor": {
+        "light": "#11171C",
+        "dark": "#E8ECF0"
+      },
+      "selectionColor": {
+        "light": "#2272B4",
+        "dark": "#8ACAFF"
+      },
+      "visualizationColors": [
+        "#4E79A7",
+        "#F28E2C",
+        "#E15759",
+        "#76B7B2",
+        "#59A14F",
+        "#EDC948",
+        "#B07AA1",
+        "#9C755F"
+      ],
+      "widgetHeaderAlignment": "LEFT"
+    }
+  }
+}
