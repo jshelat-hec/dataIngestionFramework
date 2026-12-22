@@ -18,7 +18,8 @@ CREATE TABLE bi_test.db_jobctl.saphana_source_table (
   data_sync_category STRING COLLATE UTF8_BINARY COMMENT 'label to group data sync operations on target_tables',
   data_sync_frequency STRING COLLATE UTF8_BINARY COMMENT 'label to identify the frequency of data sync operations - not enforced',
   post_sync_sql STRING COLLATE UTF8_BINARY COMMENT 'one databricks sql statement to run after each successful sync of target_table (after de-duplication); its row count is reported when it changes target_table. A failure is logged and does not fail the sync',
-  exclude_deletions BOOLEAN COMMENT 'when "true" the table is excluded from source-deletion handling (version 2 draft deletion process); not read by version 3')
+  exclude_deletions BOOLEAN COMMENT 'when "true" the table is excluded from source-deletion handling (version 2 draft deletion process); not read by version 3',
+  dedup_scope STRING COLLATE UTF8_BINARY COMMENT 'Version 4. De-duplication scope: "table" (or NULL) checks the whole table on every sync; "incremental" checks only keys with a row inserted since the start of the table\'s latest completed sync in the run log table (minus 60 minutes), and the whole table when there is no such record. Other values: warning, whole table')
 USING delta
 TBLPROPERTIES (
   'delta.checkpoint.writeStatsAsJson' = 'false',

@@ -172,7 +172,7 @@ def test_4_2_every_sync_rec_key_is_a_column():
 
 
 def test_4_2_column_names_are_unique_and_required_columns_not_null():
-    assert len(COLUMN_NAMES) == len(set(COLUMN_NAMES)) == 70
+    assert len(COLUMN_NAMES) == len(set(COLUMN_NAMES)) == 72      # 70 + dedup_scope, dedup_since_utc (4.6)
     assert [c[0] for c in dif.SYNC_LOG_COLUMNS if not c[2]] == ["record_type", "run_id", "logged_at_utc"]
 
 
@@ -221,7 +221,7 @@ def test_4_3_coerce_log_messages_and_unknown_type():
 
 def test_4_3_build_log_row_follows_column_order():
     row = dif.build_log_row({"record_type": "table", "run_id": "r1", "records_inserted": 5, "unknown_key": 1})
-    assert len(row) == 70
+    assert len(row) == 72
     assert row[COLUMN_NAMES.index("record_type")] == "table"
     assert row[COLUMN_NAMES.index("records_inserted")] == 5
     assert row[COLUMN_NAMES.index("error")] is None

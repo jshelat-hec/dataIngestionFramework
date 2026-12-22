@@ -61,6 +61,8 @@ def init_sync_rec(df_tbl2sync: Row) -> dict:
             "post_sync_sql_time_in_minutes": None,
             "post_sync_sql_operation": None,
             "post_sync_sql_rows": None,
+            "dedup_scope": None,            # 'table' or 'incremental', set by set_dedup_scope (plan L15)
+            "dedup_since_utc": None,        # incremental cutoff; None for the whole table
         }
         return sync_rec
     except AttributeError as err_text:
@@ -2001,6 +2003,9 @@ SYNC_LOG_COLUMNS = [
     ("post_sync_sql_time_in_minutes", "DOUBLE", True),
     ("post_sync_sql_operation", "STRING", True),
     ("post_sync_sql_rows", "BIGINT", True),
+    # item 4.6 (plan L15); last, so ALTER TABLE ... ADD COLUMNS gives an existing table the same order
+    ("dedup_scope", "STRING", True),
+    ("dedup_since_utc", "TIMESTAMP", True),
 ]
 
 # Records older than this are deleted at the end of each run, for the run's own parameters only (plan L10)
@@ -2292,6 +2297,91 @@ def delete_old_log_records(dif_spark: SparkSession, log_table: Optional[str], ru
         return False
 
 
+# ---------------------------------------------------------------- de-dup scope per table (version 4, plan L15)
+
+DEDUP_SCOPES = ("table", "incremental")
+# The incremental cutoff is moved back by this margin, so a small difference between the driver clock
+# (table_start_utc) and the Spark clock (current_timestamp() in the audit column) cannot skip rows.
+DEDUP_INCREMENTAL_MARGIN_MINUTES = 60
+
+
+def get_dedup_scope(df_tbl2sync: Row, sync_rec: Optional[dict] = None, lg: Optional[logging.Logger] = None) -> str:
+    """
+    The configured de-dup scope of a table: saphana_source_table.dedup_scope, 'table' or 'incremental'
+    (case-insensitive). NULL or blank means 'table'; any other value is a warning and 'table' is used.
+    Args:
+        df_tbl2sync (Row): config row
+        sync_rec (dict): receives the warning, may be None
+        lg (logging.Logger): logging handle
+    Returns:
+        str: 'table' or 'incremental'
+    """
+    value = getattr(df_tbl2sync, "dedup_scope", None)
+    if not has_value(value):
+        return "table"
+    scope = str(value).strip().lower()
+    if scope in DEDUP_SCOPES:
+        return scope
+    add_sync_warning(sync_rec, lg, f"dedup_scope '{value}' for {df_tbl2sync.target_catalog}.{df_tbl2sync.target_schema}."
+                                   f"{df_tbl2sync.target_table} is not valid ({' or '.join(DEDUP_SCOPES)}); "
+                                   f"the whole table is de-duplicated.")
+    return "table"
+
+
+def get_last_dedup_start(dif_spark: SparkSession, log_table: Optional[str], target_object_name: str,
+                         lg: Optional[logging.Logger] = None) -> Optional[datetime]:
+    """
+    Start of the latest completed sync of a table in the run log table. A completed table record means its de-dup
+    succeeded (a failed de-dup fails the table), so every row inserted before that start has been de-duplicated.
+    Args:
+        dif_spark (SparkSession): Active Spark session
+        log_table (str): run log table, or None
+        target_object_name (str): catalog.schema.table
+        lg (logging.Logger): logging handle
+    Returns:
+        Optional[datetime]: UTC start, or None when there is no log table, no completed record, or the read failed
+    """
+    if not log_table:
+        return None
+    query_str = (f"SELECT unix_micros(max(table_start_utc)) FROM {log_table} WHERE record_type = 'table' "
+                 f"AND target_object_name = :target AND sync_status = 'completed'")
+    df = exec_query(dif_spark, {}, query_str, lg, args={"target": target_object_name})
+    row = df.first() if df is not None else None
+    if row is None or row[0] is None:
+        return None
+    return datetime.fromtimestamp(int(row[0]) / 1_000_000, tz=timezone.utc)
+
+
+def set_dedup_scope(dif_spark: SparkSession, df_tbl2sync: Row, sync_rec: dict, log_table: Optional[str],
+                    lg: Optional[logging.Logger] = None) -> None:
+    """
+    Decide this sync's de-dup scope (plan L15) before the table is loaded, and record it in sync_rec:
+    dedup_scope ('table' or 'incremental') and dedup_since_utc (the cutoff, None for the whole table).
+    'incremental' uses the start of the table's latest completed sync minus DEDUP_INCREMENTAL_MARGIN_MINUTES;
+    without such a record (first run, no log table, failed read) the whole table is checked.
+    Args:
+        dif_spark (SparkSession): Active Spark session
+        df_tbl2sync (Row): config row
+        sync_rec (dict): the table's sync record
+        log_table (str): run log table, or None
+        lg (logging.Logger): logging handle
+    """
+    sync_rec["dedup_scope"], sync_rec["dedup_since_utc"] = "table", None
+    if get_dedup_scope(df_tbl2sync, sync_rec, lg) != "incremental":
+        return
+    target = sync_rec.get("target_object_name")
+    last_start = get_last_dedup_start(dif_spark, log_table, target, lg)
+    if last_start is None:
+        log_message(lg, "info", f"dedup_scope incremental for {target}: no completed sync in the run log table "
+                                f"{log_table or '(none)'}; the whole table is de-duplicated this time.")
+        return
+    sync_rec["dedup_scope"] = "incremental"
+    sync_rec["dedup_since_utc"] = last_start - timedelta(minutes=DEDUP_INCREMENTAL_MARGIN_MINUTES)
+    log_message(lg, "info", f"dedup_scope incremental for {target}: keys with a row inserted since "
+                            f"{sync_rec['dedup_since_utc'].isoformat()} (latest completed sync started "
+                            f"{last_start.isoformat()}, minus {DEDUP_INCREMENTAL_MARGIN_MINUTES} minutes).")
+
+
 def print_run_summary(records: List[dict]) -> None:
     """
     Print the table records of a run as a short table in the job/notebook output (replaces the parsed log CSV).
@@ -2466,7 +2556,8 @@ def get_tgt_pkey_column_names(df_column_map: DataFrame) -> List[str]:
     return [row["tgt_pk_column_name"] for row in rows]
 
 
-def build_dedup_queries(target_table_name: str, dup_view_name: str, pk_column_names: List[str], ts_column: str) -> dict:
+def build_dedup_queries(target_table_name: str, dup_view_name: str, pk_column_names: List[str], ts_column: str,
+                        since_utc_micros: Optional[int] = None) -> dict:
     """
     Build the SQL statements used by dedup_target_table.
 
@@ -2489,6 +2580,10 @@ def build_dedup_queries(target_table_name: str, dup_view_name: str, pk_column_na
         dup_view_name (str): name of the temporary view
         pk_column_names (List[str]): primary key column names without quotes, in key order
         ts_column (str): quoted insert timestamp column, e.g. "`zdtim_created_utc`"
+        since_utc_micros (int): version 4, dedup_scope 'incremental' (plan L15): only keys with a row whose
+            ts_column is at or after this instant (UTC microseconds) are checked; every row of such a key is
+            ranked, so the key's older copies are found wherever they are. None checks the whole table.
+            The filter is an EXISTS on the key, not GROUP BY/DISTINCT, so the RELY key does not rewrite it.
     Returns:
         dict: "view", "stats" and "merge" SQL statements
     """
@@ -2499,12 +2594,20 @@ def build_dedup_queries(target_table_name: str, dup_view_name: str, pk_column_na
     def join(left: str, right: str) -> str:
         return " AND ".join(f"{left}.{c} = {right}.{c}" for c in quoted)
 
+    keys_filter = ""
+    if since_utc_micros is not None:
+        keys_filter = f"""
+            WHERE EXISTS (
+                SELECT 1 FROM {target_table_name} AS new
+                WHERE unix_micros(new.{ts_column}) >= {int(since_utc_micros)}
+                  AND {join("tgt", "new")}
+            )"""
     # every row with its rank in its key (newest first) and the key's newest timestamp
     ranked = f"""
             SELECT {tgt_pk_list}, tgt.{ts_column} AS dif_row_ts,
                    row_number() OVER (PARTITION BY {tgt_pk_list} ORDER BY tgt.{ts_column} DESC) AS dif_rn,
                    max(tgt.{ts_column}) OVER (PARTITION BY {tgt_pk_list}) AS dif_max_ts
-            FROM {target_table_name} AS tgt"""
+            FROM {target_table_name} AS tgt{keys_filter}"""
     # one row per key that has more than one row (its second-newest row), with the key's newest timestamp
     view = f"""
         CREATE OR REPLACE TEMPORARY VIEW {dup_view_name} AS
@@ -2566,10 +2669,15 @@ def dedup_target_table(dif_spark: SparkSession, df_tbl2sync: Row, df_column_map,
             return False
 
         # "tgt" is the table being deduped, "dup" is the view of its duplicate keys with their newest timestamp
-        queries = build_dedup_queries(target_table_name, dup_view_name, pk_column_names, ts_column)
+        # dedup_scope 'incremental' (plan L15): sync_sap_data_to_raw sets dedup_since_utc from the run log table
+        since = to_utc_datetime(sync_rec.get("dedup_since_utc"))
+        since_micros = int(since.timestamp() * 1_000_000) if since is not None else None
+        queries = build_dedup_queries(target_table_name, dup_view_name, pk_column_names, ts_column, since_micros)
 
         start_datetime = datetime.now()
-        log_message(lg, "info", f"Deduplication for {target_table_name} started.")
+        log_message(lg, "info", f"Deduplication for {target_table_name} started"
+                                + (f": keys with a row inserted since {since.isoformat()} (dedup_scope incremental)."
+                                   if since is not None else ": whole table."))
 
         # Step 1: view of the duplicate keys
         query_str = queries["view"]
@@ -2728,6 +2836,8 @@ def sync_sap_data_to_raw(dif_spark, catalog_name, source_type, source_system, da
                 sync_rec["failed_step"] = "validate computed_column"
                 table_ok = False
             else:
+                # before the load, so this run's own failed sync can never become the cutoff (plan L15)
+                set_dedup_scope(dif_spark, df_tbl2sync, sync_rec, log_table, lg)
                 table_ok = load_data_from_source_system(dif_spark, jdbc_options, df_tbl2sync, sync_rec, lg)
 
             if table_ok:

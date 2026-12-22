@@ -71,7 +71,9 @@ CREATE TABLE bi_test.db_jobctl.dif_sync_log (
   vacuum_time_in_minutes DOUBLE,
   post_sync_sql_time_in_minutes DOUBLE,
   post_sync_sql_operation STRING,
-  post_sync_sql_rows BIGINT)
+  post_sync_sql_rows BIGINT,
+  dedup_scope STRING COMMENT 'table or incremental: the de-dup scope used in this sync',
+  dedup_since_utc TIMESTAMP COMMENT 'incremental: keys with a row inserted at or after this instant were checked')
 USING delta
 CLUSTER BY AUTO
 COMMENT 'DIF run log: one record per synced table and one per run (version 4)'
